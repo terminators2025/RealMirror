@@ -23,7 +23,7 @@ Optimized training script for lerobot policies.
 
 Required Arguments:
   -d <dataset_path>          Path to the root of the dataset.
-  -p <policy_type>           The type of policy to train. Available: act | diffusion | smolvla.
+  -p <policy_type>           The type of policy to train. Available: act | diffusion | smolvla | supertiny | supertinylang.
   -o <output_directory_name> Suffix for the output directory.
 
 Optional Arguments:
@@ -78,11 +78,11 @@ main() {
     fi
 
     case "${POLICY_TYPE}" in
-        "act"|"diffusion"|"smolvla")
+        "act"|"diffusion"|"smolvla"|"supertiny"|"supertinylang")
             # Valid policy, continue
             ;;
         *) 
-            die "Invalid policy type '${POLICY_TYPE}'. Choose from: act, diffusion, smolvla."
+            die "Invalid policy type '${POLICY_TYPE}'. Choose from: act, diffusion, smolvla, supertiny, supertinylang."
             ;;
     esac
 

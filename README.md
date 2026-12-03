@@ -127,12 +127,13 @@ cd RealMirror
 2. Fetch lerobot by git submodule command:
 ```bash
 GIT_LFS_SKIP_SMUDGE=1 git submodule init
-GIT_LFS_SKIP_SMUDGE=1 git submodule update
-cd thirdparty/lerobot
+GIT_LFS_SMUDGE=1 GIT_LFS_SKIP_SMUDGE=1 git submodule update
 
-# Checkout and apply patch of lerobot
-git checkout fe88c5942cce222c5463350d999a463b9016cf8c
-git apply ../../patches/lerobot_customizations.patch
+# One command: checks out the pinned LeRobot commit and applies the right patch.
+#   default           benchmark / training profile
+#   --profile full    A2 real-robot profile: also adds the supertiny policies
+bash patches/apply_lerobot_patch.sh
+# bash patches/apply_lerobot_patch.sh --profile full
 ```
 3. Install LeRobot in editable mode into Isaac Sim's Python environment
 ```bash

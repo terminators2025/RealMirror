@@ -1,0 +1,2312 @@
+diff --git a/lerobot/common/policies/__init__.py b/lerobot/common/policies/__init__.py
+index 9cb0f6234..b29253857 100644
+--- a/lerobot/common/policies/__init__.py
++++ b/lerobot/common/policies/__init__.py
+@@ -18,3 +18,5 @@ from .pi0.configuration_pi0 import PI0Config as PI0Config
+ from .smolvla.configuration_smolvla import SmolVLAConfig as SmolVLAConfig
+ from .tdmpc.configuration_tdmpc import TDMPCConfig as TDMPCConfig
+ from .vqbet.configuration_vqbet import VQBeTConfig as VQBeTConfig
++from .supertiny.configuration_supertiny import SuperTinyConfig as SuperTinyConfig
++from .supertinylang.configuration_supertinylang import SuperTinyLangConfig as SuperTinyLangConfig
+\ No newline at end of file
+diff --git a/lerobot/common/policies/act/configuration_act.py b/lerobot/common/policies/act/configuration_act.py
+index 7a5819b74..3e4cc4ecf 100644
+--- a/lerobot/common/policies/act/configuration_act.py
++++ b/lerobot/common/policies/act/configuration_act.py
+@@ -92,8 +92,8 @@ class ACTConfig(PreTrainedConfig):
+ 
+     # Input / output structure.
+     n_obs_steps: int = 1
+-    chunk_size: int = 100
+-    n_action_steps: int = 100
++    chunk_size: int = 30
++    n_action_steps: int = 30
+ 
+     normalization_mapping: dict[str, NormalizationMode] = field(
+         default_factory=lambda: {
+@@ -145,11 +145,6 @@ class ACTConfig(PreTrainedConfig):
+             raise ValueError(
+                 f"`vision_backbone` must be one of the ResNet variants. Got {self.vision_backbone}."
+             )
+-        if self.temporal_ensemble_coeff is not None and self.n_action_steps > 1:
+-            raise NotImplementedError(
+-                "`n_action_steps` must be 1 when using temporal ensembling. This is "
+-                "because the policy needs to be queried every step to compute the ensembled action."
+-            )
+         if self.n_action_steps > self.chunk_size:
+             raise ValueError(
+                 f"The chunk size is the upper bound for the number of action steps per model invocation. Got "
+diff --git a/lerobot/common/policies/act/modeling_act.py b/lerobot/common/policies/act/modeling_act.py
+index e7e74bf38..235153286 100644
+--- a/lerobot/common/policies/act/modeling_act.py
++++ b/lerobot/common/policies/act/modeling_act.py
+@@ -74,7 +74,7 @@ class ACTPolicy(PreTrainedPolicy):
+         self.model = ACT(config)
+ 
+         if config.temporal_ensemble_coeff is not None:
+-            self.temporal_ensembler = ACTTemporalEnsembler(config.temporal_ensemble_coeff, config.chunk_size)
++            self.temporal_ensembler = ACTTemporalEnsembler(config.temporal_ensemble_coeff, config.n_action_steps)
+ 
+         self.reset()
+ 
+@@ -107,13 +107,16 @@ class ACTPolicy(PreTrainedPolicy):
+             self._action_queue = deque([], maxlen=self.config.n_action_steps)
+ 
+     @torch.no_grad
+-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
++    def select_action(self, batch: dict[str, Tensor], custom: bool = False) -> Tensor:
+         """Select a single action given environment observations.
+ 
+         This method wraps `select_actions` in order to return one action at a time for execution in the
+         environment. It works by managing the actions in a queue and only calling `select_actions` when the
+         queue is empty.
+         """
++
++        if custom: return self.select_action_custom(batch)
++
+         self.eval()
+ 
+         batch = self.normalize_inputs(batch)
+@@ -141,6 +144,34 @@ class ACTPolicy(PreTrainedPolicy):
+             # effectively has shape (n_action_steps, batch_size, *), hence the transpose.
+             self._action_queue.extend(actions.transpose(0, 1))
+         return self._action_queue.popleft()
++    
++    @torch.no_grad
++    def select_action_custom(self, batch: dict[str, Tensor]) -> Tensor:
++        """Select a single action given environment observations.
++
++        This method wraps `select_actions` in order to return all actions at a time for execution in the
++        environment.
++        """
++        self.eval()
++
++        batch = self.normalize_inputs(batch)
++        if self.config.image_features:
++            batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
++            batch["observation.images"] = [batch[key] for key in self.config.image_features]
++        
++        # query the policy.
++        actions = self.model(batch)[0][:, : self.config.n_action_steps]
++
++        # TODO(rcadene): make _forward return output dictionary?
++        actions = self.unnormalize_outputs({"action": actions})["action"]
++
++        # If we are doing temporal ensembling, do online updates where we keep track of the number of actions
++        # we are ensembling over.
++        if self.config.temporal_ensemble_coeff is not None:
++            action = self.temporal_ensembler.update(actions)
++            return action
++
++        return actions
+ 
+     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
+         """Run the batch through the model and compute the loss for training or validation."""
+diff --git a/lerobot/common/policies/diffusion/configuration_diffusion.py b/lerobot/common/policies/diffusion/configuration_diffusion.py
+index c8841f06b..ecad235e7 100644
+--- a/lerobot/common/policies/diffusion/configuration_diffusion.py
++++ b/lerobot/common/policies/diffusion/configuration_diffusion.py
+@@ -104,9 +104,9 @@ class DiffusionConfig(PreTrainedConfig):
+     """
+ 
+     # Inputs / output structure.
+-    n_obs_steps: int = 2
+-    horizon: int = 16
+-    n_action_steps: int = 8
++    n_obs_steps: int = 1
++    horizon: int = 32
++    n_action_steps: int = 16
+ 
+     normalization_mapping: dict[str, NormalizationMode] = field(
+         default_factory=lambda: {
+@@ -118,15 +118,15 @@ class DiffusionConfig(PreTrainedConfig):
+ 
+     # The original implementation doesn't sample frames for the last 7 steps,
+     # which avoids excessive padding and leads to improved training results.
+-    drop_n_last_frames: int = 7  # horizon - n_action_steps - n_obs_steps + 1
++    drop_n_last_frames: int = 16  # horizon - n_action_steps - n_obs_steps + 1
+ 
+     # Architecture / modeling.
+     # Vision backbone.
+     vision_backbone: str = "resnet18"
+-    crop_shape: tuple[int, int] | None = (84, 84)
+-    crop_is_random: bool = True
+-    pretrained_backbone_weights: str | None = None
+-    use_group_norm: bool = True
++    crop_shape: tuple[int, int] | None = None
++    crop_is_random: bool = False
++    pretrained_backbone_weights: str | None = "ResNet18_Weights.IMAGENET1K_V1" 
++    use_group_norm: bool = False
+     spatial_softmax_num_keypoints: int = 32
+     use_separate_rgb_encoder_per_camera: bool = False
+     # Unet.
+@@ -151,6 +151,10 @@ class DiffusionConfig(PreTrainedConfig):
+     # Loss computation
+     do_mask_loss_for_padding: bool = False
+ 
++    # Inference.
++    # Note: the value used when temporal ensembling is enabled is 0.01.
++    temporal_ensemble_coeff: float | None = None
++
+     # Training presets
+     optimizer_lr: float = 1e-4
+     optimizer_betas: tuple = (0.95, 0.999)
+diff --git a/lerobot/common/policies/diffusion/modeling_diffusion.py b/lerobot/common/policies/diffusion/modeling_diffusion.py
+index 446e2cb6e..f898f55a2 100644
+--- a/lerobot/common/policies/diffusion/modeling_diffusion.py
++++ b/lerobot/common/policies/diffusion/modeling_diffusion.py
+@@ -83,6 +83,9 @@ class DiffusionPolicy(PreTrainedPolicy):
+ 
+         self.diffusion = DiffusionModel(config)
+ 
++        if config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler = DiffusionTemporalEnsembler(config.temporal_ensemble_coeff, config.n_action_steps)
++
+         self.reset()
+ 
+     def get_optim_params(self) -> dict:
+@@ -90,17 +93,24 @@ class DiffusionPolicy(PreTrainedPolicy):
+ 
+     def reset(self):
+         """Clear observation and action queues. Should be called on `env.reset()`"""
+-        self._queues = {
+-            "observation.state": deque(maxlen=self.config.n_obs_steps),
+-            "action": deque(maxlen=self.config.n_action_steps),
+-        }
++        if self.config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler.reset()
++            self._queues = {
++                "observation.state": deque(maxlen=self.config.n_obs_steps),
++            }
++        else:
++            self._queues = {
++                "observation.state": deque(maxlen=self.config.n_obs_steps),
++                "action": deque(maxlen=self.config.n_action_steps),
++            }
++
+         if self.config.image_features:
+             self._queues["observation.images"] = deque(maxlen=self.config.n_obs_steps)
+         if self.config.env_state_feature:
+             self._queues["observation.environment_state"] = deque(maxlen=self.config.n_obs_steps)
+ 
+     @torch.no_grad
+-    def select_action(self, batch: dict[str, Tensor]) -> Tensor:
++    def select_action(self, batch: dict[str, Tensor], custom: bool = False) -> Tensor:
+         """Select a single action given environment observations.
+ 
+         This method handles caching a history of observations and an action trajectory generated by the
+@@ -121,6 +131,9 @@ class DiffusionPolicy(PreTrainedPolicy):
+         "horizon" may not the best name to describe what the variable actually means, because this period is
+         actually measured from the first observation which (if `n_obs_steps` > 1) happened in the past.
+         """
++
++        if custom: return self.select_action_custom(batch)
++
+         batch = self.normalize_inputs(batch)
+         if self.config.image_features:
+             batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
+@@ -143,6 +156,36 @@ class DiffusionPolicy(PreTrainedPolicy):
+         action = self._queues["action"].popleft()
+         return action
+ 
++    @torch.no_grad
++    def select_action_custom(self, batch: dict[str, Tensor]) -> Tensor:
++        """Select a single action given environment observations.
++
++        This method wraps `select_actions` in order to return all actions at a time for execution in the
++        environment.
++        """
++
++        batch = self.normalize_inputs(batch)
++        if self.config.image_features:
++            batch = dict(batch)  # shallow copy so that adding a key doesn't modify the original
++            batch["observation.images"] = torch.stack(
++                [batch[key] for key in self.config.image_features], dim=-4
++            )
++        # Note: It's important that this happens after stacking the images into a single key.
++        self._queues = populate_queues(self._queues, batch)
++
++        # stack n latest observations from the queue
++        batch = {k: torch.stack(list(self._queues[k]), dim=1) for k in batch if k in self._queues}
++        actions = self.diffusion.generate_actions(batch)
++
++        # TODO(rcadene): make above methods return output dictionary?
++        actions = self.unnormalize_outputs({"action": actions})["action"]
++
++        if self.config.temporal_ensemble_coeff is not None:                   
++            action = self.temporal_ensembler.update(actions)
++            return action
++
++        return actions
++
+     def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, None]:
+         """Run the batch through the model and compute the loss for training or validation."""
+         batch = self.normalize_inputs(batch)
+@@ -157,6 +200,97 @@ class DiffusionPolicy(PreTrainedPolicy):
+         return loss, None
+ 
+ 
++class DiffusionTemporalEnsembler:
++    def __init__(self, temporal_ensemble_coeff: float, chunk_size: int) -> None:
++        """Temporal ensembling as described in Algorithm 2 of https://huggingface.co/papers/2304.13705.
++
++        The weights are calculated as wᵢ = exp(-temporal_ensemble_coeff * i) where w₀ is the oldest action.
++        They are then normalized to sum to 1 by dividing by Σwᵢ. Here's some intuition around how the
++        coefficient works:
++            - Setting it to 0 uniformly weighs all actions.
++            - Setting it positive gives more weight to older actions.
++            - Setting it negative gives more weight to newer actions.
++        NOTE: The default value for `temporal_ensemble_coeff` used by the original ACT work is 0.01. This
++        results in older actions being weighed more highly than newer actions (the experiments documented in
++        https://github.com/huggingface/lerobot/pull/319 hint at why highly weighing new actions might be
++        detrimental: doing so aggressively may diminish the benefits of action chunking).
++
++        Here we use an online method for computing the average rather than caching a history of actions in
++        order to compute the average offline. For a simple 1D sequence it looks something like:
++
++        ```
++        import torch
++
++        seq = torch.linspace(8, 8.5, 100)
++        print(seq)
++
++        m = 0.01
++        exp_weights = torch.exp(-m * torch.arange(len(seq)))
++        print(exp_weights)
++
++        # Calculate offline
++        avg = (exp_weights * seq).sum() / exp_weights.sum()
++        print("offline", avg)
++
++        # Calculate online
++        for i, item in enumerate(seq):
++            if i == 0:
++                avg = item
++                continue
++            avg *= exp_weights[:i].sum()
++            avg += item * exp_weights[i]
++            avg /= exp_weights[:i+1].sum()
++        print("online", avg)
++        ```
++        """
++        self.chunk_size = chunk_size
++        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size))
++        self.ensemble_weights_cumsum = torch.cumsum(self.ensemble_weights, dim=0)
++        self.reset()
++
++    def reset(self):
++        """Resets the online computation variables."""
++        self.ensembled_actions = None
++        # (chunk_size,) count of how many actions are in the ensemble for each time step in the sequence.
++        self.ensembled_actions_count = None
++
++    def update(self, actions: Tensor) -> Tensor:
++        """
++        Takes a (batch, chunk_size, action_dim) sequence of actions, update the temporal ensemble for all
++        time steps, and pop/return the next batch of actions in the sequence.
++        """
++        self.ensemble_weights = self.ensemble_weights.to(device=actions.device)
++        self.ensemble_weights_cumsum = self.ensemble_weights_cumsum.to(device=actions.device)
++        if self.ensembled_actions is None:
++            # Initializes `self._ensembled_action` to the sequence of actions predicted during the first
++            # time step of the episode.
++            self.ensembled_actions = actions.clone()
++            # Note: The last dimension is unsqueeze to make sure we can broadcast properly for tensor
++            # operations later.
++            self.ensembled_actions_count = torch.ones(
++                (self.chunk_size, 1), dtype=torch.long, device=self.ensembled_actions.device
++            )
++        else:
++            # self.ensembled_actions will have shape (batch_size, chunk_size - 1, action_dim). Compute
++            # the online update for those entries.
++            self.ensembled_actions *= self.ensemble_weights_cumsum[self.ensembled_actions_count - 1]
++            self.ensembled_actions += actions[:, :-1] * self.ensemble_weights[self.ensembled_actions_count]
++            self.ensembled_actions /= self.ensemble_weights_cumsum[self.ensembled_actions_count]
++            self.ensembled_actions_count = torch.clamp(self.ensembled_actions_count + 1, max=self.chunk_size)
++            # The last action, which has no prior online average, needs to get concatenated onto the end.
++            self.ensembled_actions = torch.cat([self.ensembled_actions, actions[:, -1:]], dim=1)
++            self.ensembled_actions_count = torch.cat(
++                [self.ensembled_actions_count, torch.ones_like(self.ensembled_actions_count[-1:])]
++            )
++        # "Consume" the first action.
++        action, self.ensembled_actions, self.ensembled_actions_count = (
++            self.ensembled_actions[:, 0],
++            self.ensembled_actions[:, 1:],
++            self.ensembled_actions_count[1:],
++        )
++        return action
++
++
+ def _make_noise_scheduler(name: str, **kwargs: dict) -> DDPMScheduler | DDIMScheduler:
+     """
+     Factory for noise scheduler instances of the requested type. All kwargs are passed
+diff --git a/lerobot/common/policies/factory.py b/lerobot/common/policies/factory.py
+index 682bb8cee..ebe407fbe 100644
+--- a/lerobot/common/policies/factory.py
++++ b/lerobot/common/policies/factory.py
+@@ -32,6 +32,8 @@ from lerobot.common.policies.sac.reward_model.configuration_classifier import Re
+ from lerobot.common.policies.smolvla.configuration_smolvla import SmolVLAConfig
+ from lerobot.common.policies.tdmpc.configuration_tdmpc import TDMPCConfig
+ from lerobot.common.policies.vqbet.configuration_vqbet import VQBeTConfig
++from lerobot.common.policies.supertiny.configuration_supertiny import SuperTinyConfig
++from lerobot.common.policies.supertinylang.configuration_supertinylang import SuperTinyLangConfig
+ from lerobot.configs.policies import PreTrainedConfig
+ from lerobot.configs.types import FeatureType
+ 
+@@ -74,6 +76,14 @@ def get_policy_class(name: str) -> PreTrainedPolicy:
+         from lerobot.common.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+ 
+         return SmolVLAPolicy
++    elif name == "supertiny":
++        from lerobot.common.policies.supertiny.modeling_supertiny import SuperTinyPolicy
++
++        return SuperTinyPolicy
++    elif name == "supertinylang":
++        from lerobot.common.policies.supertinylang.modeling_supertinylang import SuperTinyLangPolicy
++
++        return SuperTinyLangPolicy
+     else:
+         raise NotImplementedError(f"Policy with name {name} is not implemented.")
+ 
+@@ -95,6 +105,10 @@ def make_policy_config(policy_type: str, **kwargs) -> PreTrainedConfig:
+         return SACConfig(**kwargs)
+     elif policy_type == "smolvla":
+         return SmolVLAConfig(**kwargs)
++    elif policy_type == "supertiny":
++        return SuperTinyConfig(**kwargs)
++    elif policy_type == "supertinylang":
++        return SuperTinyLangConfig(**kwargs)
+     elif policy_type == "reward_classifier":
+         return RewardClassifierConfig(**kwargs)
+     else:
+diff --git a/lerobot/common/policies/pi0/configuration_pi0.py b/lerobot/common/policies/pi0/configuration_pi0.py
+index 8c7cc1305..f4aa09774 100644
+--- a/lerobot/common/policies/pi0/configuration_pi0.py
++++ b/lerobot/common/policies/pi0/configuration_pi0.py
+@@ -27,8 +27,8 @@ from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+ class PI0Config(PreTrainedConfig):
+     # Input / output structure.
+     n_obs_steps: int = 1
+-    chunk_size: int = 50
+-    n_action_steps: int = 50
++    chunk_size: int = 30
++    n_action_steps: int = 30
+ 
+     normalization_mapping: dict[str, NormalizationMode] = field(
+         default_factory=lambda: {
+@@ -68,13 +68,17 @@ class PI0Config(PreTrainedConfig):
+ 
+     # Attention utils
+     use_cache: bool = True
+-    attention_implementation: str = "eager"  # or fa2, flex
++    attention_implementation: str = "eager"  # eager, or fa2, flex
+ 
+     # Finetuning settings
+-    freeze_vision_encoder: bool = True
++    freeze_vision_encoder: bool = False
+     train_expert_only: bool = False
+     train_state_proj: bool = True
+ 
++    # Inference.
++    # Note: the value used when temporal ensembling is enabled is 0.01.
++    temporal_ensemble_coeff: float | None = None
++
+     # Training presets
+     optimizer_lr: float = 2.5e-5
+     optimizer_betas: tuple[float, float] = (0.9, 0.95)
+diff --git a/lerobot/common/policies/pi0/modeling_pi0.py b/lerobot/common/policies/pi0/modeling_pi0.py
+index 1d8a50559..e638071ed 100644
+--- a/lerobot/common/policies/pi0/modeling_pi0.py
++++ b/lerobot/common/policies/pi0/modeling_pi0.py
+@@ -247,27 +247,36 @@ class PI0Policy(PreTrainedPolicy):
+         self.unnormalize_outputs = Unnormalize(
+             config.output_features, config.normalization_mapping, dataset_stats
+         )
+-
+-        self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
++        # self.language_tokenizer = AutoTokenizer.from_pretrained("google/paligemma-3b-pt-224")
++        self.language_tokenizer = AutoTokenizer.from_pretrained("paligemma-3b-pt-224")
+         self.model = PI0FlowMatching(config)
+ 
++        if config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler = PI0TemporalEnsembler(config.temporal_ensemble_coeff, config.n_action_steps)
++
+         self.reset()
+ 
+     def reset(self):
+         """This should be called whenever the environment is reset."""
+-        self._action_queue = deque([], maxlen=self.config.n_action_steps)
++        if self.config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler.reset()
++        else:
++            self._action_queue = deque([], maxlen=self.config.n_action_steps)
+ 
+     def get_optim_params(self) -> dict:
+         return self.parameters()
+ 
+     @torch.no_grad
+-    def select_action(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
++    def select_action(self, batch: dict[str, Tensor], noise: Tensor | None = None, custom: bool = False) -> Tensor:
+         """Select a single action given environment observations.
+ 
+         This method wraps `select_actions` in order to return one action at a time for execution in the
+         environment. It works by managing the actions in a queue and only calling `select_actions` when the
+         queue is empty.
+         """
++        
++        if custom: return self.select_action_custom(batch, noise)
++        
+         self.eval()
+ 
+         if self.config.adapt_to_pi_aloha:
+@@ -299,6 +308,45 @@ class PI0Policy(PreTrainedPolicy):
+             # effectively has shape (n_action_steps, batch_size, *), hence the transpose.
+             self._action_queue.extend(actions.transpose(0, 1))
+         return self._action_queue.popleft()
++    
++    @torch.no_grad
++    def select_action_custom(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
++        """Select a single action given environment observations.
++
++        This method wraps `select_actions` in order to return one action at a time for execution in the
++        environment. It works by managing the actions in a queue and only calling `select_actions` when the
++        queue is empty.
++        """
++        self.eval()
++
++        if self.config.adapt_to_pi_aloha:
++            batch[OBS_STATE] = self._pi_aloha_decode_state(batch[OBS_STATE])
++
++        batch = self.normalize_inputs(batch)
++
++        # query the policy.
++        images, img_masks = self.prepare_images(batch)
++        state = self.prepare_state(batch)
++        lang_tokens, lang_masks = self.prepare_language(batch)
++
++        actions = self.model.sample_actions(
++            images, img_masks, lang_tokens, lang_masks, state, noise=noise
++        )
++
++        # Unpad actions
++        original_action_dim = self.config.action_feature.shape[0]
++        actions = actions[:, :, :original_action_dim]
++
++        actions = self.unnormalize_outputs({"action": actions})["action"]
++
++        if self.config.adapt_to_pi_aloha:
++            actions = self._pi_aloha_encode_actions(actions)
++
++        if self.config.temporal_ensemble_coeff is not None:
++            action = self.temporal_ensembler.update(actions)
++            return action
++
++        return actions
+ 
+     def forward(self, batch: dict[str, Tensor], noise=None, time=None) -> tuple[Tensor, dict[str, Tensor]]:
+         """Do a full training forward pass to compute the loss"""
+@@ -436,6 +484,97 @@ class PI0Policy(PreTrainedPolicy):
+         return actions
+ 
+ 
++class PI0TemporalEnsembler:
++    def __init__(self, temporal_ensemble_coeff: float, chunk_size: int) -> None:
++        """Temporal ensembling as described in Algorithm 2 of https://huggingface.co/papers/2304.13705.
++
++        The weights are calculated as wᵢ = exp(-temporal_ensemble_coeff * i) where w₀ is the oldest action.
++        They are then normalized to sum to 1 by dividing by Σwᵢ. Here's some intuition around how the
++        coefficient works:
++            - Setting it to 0 uniformly weighs all actions.
++            - Setting it positive gives more weight to older actions.
++            - Setting it negative gives more weight to newer actions.
++        NOTE: The default value for `temporal_ensemble_coeff` used by the original ACT work is 0.01. This
++        results in older actions being weighed more highly than newer actions (the experiments documented in
++        https://github.com/huggingface/lerobot/pull/319 hint at why highly weighing new actions might be
++        detrimental: doing so aggressively may diminish the benefits of action chunking).
++
++        Here we use an online method for computing the average rather than caching a history of actions in
++        order to compute the average offline. For a simple 1D sequence it looks something like:
++
++        ```
++        import torch
++
++        seq = torch.linspace(8, 8.5, 100)
++        print(seq)
++
++        m = 0.01
++        exp_weights = torch.exp(-m * torch.arange(len(seq)))
++        print(exp_weights)
++
++        # Calculate offline
++        avg = (exp_weights * seq).sum() / exp_weights.sum()
++        print("offline", avg)
++
++        # Calculate online
++        for i, item in enumerate(seq):
++            if i == 0:
++                avg = item
++                continue
++            avg *= exp_weights[:i].sum()
++            avg += item * exp_weights[i]
++            avg /= exp_weights[:i+1].sum()
++        print("online", avg)
++        ```
++        """
++        self.chunk_size = chunk_size
++        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size))
++        self.ensemble_weights_cumsum = torch.cumsum(self.ensemble_weights, dim=0)
++        self.reset()
++
++    def reset(self):
++        """Resets the online computation variables."""
++        self.ensembled_actions = None
++        # (chunk_size,) count of how many actions are in the ensemble for each time step in the sequence.
++        self.ensembled_actions_count = None
++
++    def update(self, actions: Tensor) -> Tensor:
++        """
++        Takes a (batch, chunk_size, action_dim) sequence of actions, update the temporal ensemble for all
++        time steps, and pop/return the next batch of actions in the sequence.
++        """
++        self.ensemble_weights = self.ensemble_weights.to(device=actions.device)
++        self.ensemble_weights_cumsum = self.ensemble_weights_cumsum.to(device=actions.device)
++        if self.ensembled_actions is None:
++            # Initializes `self._ensembled_action` to the sequence of actions predicted during the first
++            # time step of the episode.
++            self.ensembled_actions = actions.clone()
++            # Note: The last dimension is unsqueeze to make sure we can broadcast properly for tensor
++            # operations later.
++            self.ensembled_actions_count = torch.ones(
++                (self.chunk_size, 1), dtype=torch.long, device=self.ensembled_actions.device
++            )
++        else:
++            # self.ensembled_actions will have shape (batch_size, chunk_size - 1, action_dim). Compute
++            # the online update for those entries.
++            self.ensembled_actions *= self.ensemble_weights_cumsum[self.ensembled_actions_count - 1]
++            self.ensembled_actions += actions[:, :-1] * self.ensemble_weights[self.ensembled_actions_count]
++            self.ensembled_actions /= self.ensemble_weights_cumsum[self.ensembled_actions_count]
++            self.ensembled_actions_count = torch.clamp(self.ensembled_actions_count + 1, max=self.chunk_size)
++            # The last action, which has no prior online average, needs to get concatenated onto the end.
++            self.ensembled_actions = torch.cat([self.ensembled_actions, actions[:, -1:]], dim=1)
++            self.ensembled_actions_count = torch.cat(
++                [self.ensembled_actions_count, torch.ones_like(self.ensembled_actions_count[-1:])]
++            )
++        # "Consume" the first action.
++        action, self.ensembled_actions, self.ensembled_actions_count = (
++            self.ensembled_actions[:, 0],
++            self.ensembled_actions[:, 1:],
++            self.ensembled_actions_count[1:],
++        )
++        return action
++
++
+ class PI0FlowMatching(nn.Module):
+     """
+     π0: A Vision-Language-Action Flow Model for General Robot Control
+diff --git a/lerobot/common/policies/pi0/paligemma_with_expert.py b/lerobot/common/policies/pi0/paligemma_with_expert.py
+index fb5077fb2..14ba67dca 100644
+--- a/lerobot/common/policies/pi0/paligemma_with_expert.py
++++ b/lerobot/common/policies/pi0/paligemma_with_expert.py
+@@ -193,6 +193,11 @@ class PaliGemmaWithExpertModel(PreTrainedModel):
+             for params in self.paligemma.parameters():
+                 params.requires_grad = False
+ 
++        # if not self.config.freeze_vision_encoder:
++        #     self.paligemma.vision_tower.train()
++        #     for params in self.paligemma.vision_tower.parameters():
++        #         params.requires_grad = True
++
+     def train(self, mode: bool = True):
+         super().train(mode)
+ 
+diff --git a/lerobot/common/policies/smolvla/configuration_smolvla.py b/lerobot/common/policies/smolvla/configuration_smolvla.py
+index 5996cf2e7..32361c562 100644
+--- a/lerobot/common/policies/smolvla/configuration_smolvla.py
++++ b/lerobot/common/policies/smolvla/configuration_smolvla.py
+@@ -27,8 +27,8 @@ from lerobot.configs.types import FeatureType, NormalizationMode, PolicyFeature
+ class SmolVLAConfig(PreTrainedConfig):
+     # Input / output structure.
+     n_obs_steps: int = 1
+-    chunk_size: int = 50
+-    n_action_steps: int = 50
++    chunk_size: int = 30
++    n_action_steps: int = 30
+ 
+     normalization_mapping: dict[str, NormalizationMode] = field(
+         default_factory=lambda: {
+@@ -39,8 +39,8 @@ class SmolVLAConfig(PreTrainedConfig):
+     )
+ 
+     # Shorter state and action vectors will be padded
+-    max_state_dim: int = 32
+-    max_action_dim: int = 32
++    max_state_dim: int = 36
++    max_action_dim: int = 36
+ 
+     # Image preprocessing
+     resize_imgs_with_padding: tuple[int, int] = (512, 512)
+@@ -67,10 +67,14 @@ class SmolVLAConfig(PreTrainedConfig):
+     use_cache: bool = True
+ 
+     # Finetuning settings
+-    freeze_vision_encoder: bool = True
+-    train_expert_only: bool = True
++    freeze_vision_encoder: bool = False
++    train_expert_only: bool = False
+     train_state_proj: bool = True
+ 
++    # Inference.
++    # Note: the value used when temporal ensembling is enabled is 0.01.
++    temporal_ensemble_coeff: float | None = None
++
+     # Training presets
+     optimizer_lr: float = 1e-4
+     optimizer_betas: tuple[float, float] = (0.9, 0.95)
+@@ -82,8 +86,9 @@ class SmolVLAConfig(PreTrainedConfig):
+     scheduler_decay_steps: int = 30_000
+     scheduler_decay_lr: float = 2.5e-6
+ 
+-    vlm_model_name: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"  # Select the VLM backbone.
+-    load_vlm_weights: bool = False  # Set to True in case of training the expert from scratch. True when init from pretrained SmolVLA weights
++    # vlm_model_name: str = "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"  # Select the VLM backbone.
++    vlm_model_name: str = "SmolVLM2-500M-Video-Instruct"
++    load_vlm_weights: bool = True  # Set to True in case of training the expert from scratch. True when init from pretrained SmolVLA weights
+ 
+     add_image_special_tokens: bool = False  # Whether to use special image tokens around image features.
+ 
+@@ -96,7 +101,7 @@ class SmolVLAConfig(PreTrainedConfig):
+     num_expert_layers: int = -1  # Less or equal to 0 is the default where the action expert has the same number of layers of VLM. Otherwise the expert have less layers.
+     num_vlm_layers: int = 16  # Number of layers used in the VLM (first num_vlm_layers layers)
+     self_attn_every_n_layers: int = 2  # Interleave SA layers each self_attn_every_n_layers
+-    expert_width_multiplier: float = 0.75  # The action expert hidden size (wrt to the VLM)
++    expert_width_multiplier: float = 1  # The action expert hidden size (wrt to the VLM)
+ 
+     min_period: float = 4e-3  # sensitivity range for the timestep used in sine-cosine positional encoding
+     max_period: float = 4.0
+diff --git a/lerobot/common/policies/smolvla/modeling_smolvla.py b/lerobot/common/policies/smolvla/modeling_smolvla.py
+index 5e0a9622e..62ec5001b 100644
+--- a/lerobot/common/policies/smolvla/modeling_smolvla.py
++++ b/lerobot/common/policies/smolvla/modeling_smolvla.py
+@@ -355,13 +355,21 @@ class SmolVLAPolicy(PreTrainedPolicy):
+ 
+         self.language_tokenizer = AutoProcessor.from_pretrained(self.config.vlm_model_name).tokenizer
+         self.model = VLAFlowMatching(config)
++
++        if config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler = SmolVLATemporalEnsembler(config.temporal_ensemble_coeff, config.chunk_size)
++
+         self.reset()
+ 
+     def reset(self):
+         """This should be called whenever the environment is reset."""
+-        self._queues = {
+-            ACTION: deque(maxlen=self.config.n_action_steps),
+-        }
++        if self.config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler.reset()
++            self._queues = {}
++        else:
++            self._queues = {
++                ACTION: deque(maxlen=self.config.n_action_steps),
++            }
+ 
+     # HACK(aliberts, danaaubakirova): we overwrite this classmethod here to fix smolVLA-specific issues
+     @classmethod
+@@ -384,13 +392,16 @@ class SmolVLAPolicy(PreTrainedPolicy):
+         return self.parameters()
+ 
+     @torch.no_grad
+-    def select_action(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
++    def select_action(self, batch: dict[str, Tensor], noise: Tensor | None = None, custom: bool = False) -> Tensor:
+         """Select a single action given environment observations.
+ 
+         This method wraps `select_actions` in order to return one action at a time for execution in the
+         environment. It works by managing the actions in a queue and only calling `select_actions` when the
+         queue is empty.
+         """
++
++        if custom: return self.select_action_custom(batch, noise)
++
+         self.eval()
+ 
+         if self.config.adapt_to_pi_aloha:
+@@ -426,6 +437,47 @@ class SmolVLAPolicy(PreTrainedPolicy):
+             self._queues[ACTION].extend(actions.transpose(0, 1)[: self.config.n_action_steps])
+         return self._queues[ACTION].popleft()
+ 
++    @torch.no_grad
++    def select_action_custom(self, batch: dict[str, Tensor], noise: Tensor | None = None) -> Tensor:
++        """Select a single action given environment observations.
++
++        This method wraps `select_actions` in order to return all actions at a time for execution in the
++        environment.
++        """
++        self.eval()
++
++        if self.config.adapt_to_pi_aloha:
++            batch[OBS_STATE] = self._pi_aloha_decode_state(batch[OBS_STATE])
++
++        batch = self.normalize_inputs(batch)
++
++        self._queues = populate_queues(self._queues, batch, exclude_keys=[ACTION])
++        
++        for k in batch:
++            if k in self._queues:
++                batch[k] = torch.stack(list(self._queues[k]), dim=1)
++        images, img_masks = self.prepare_images(batch)
++        state = self.prepare_state(batch)
++        lang_tokens, lang_masks = self.prepare_language(batch)
++
++        actions = self.model.sample_actions(
++            images, img_masks, lang_tokens, lang_masks, state, noise=noise
++        )
++        # Unpad actions
++        original_action_dim = self.config.action_feature.shape[0]
++        actions = actions[:, :, :original_action_dim]
++
++        actions = self.unnormalize_outputs({"action": actions})["action"]
++
++        if self.config.adapt_to_pi_aloha:
++            actions = self._pi_aloha_encode_actions(actions)
++        
++        if self.config.temporal_ensemble_coeff is not None:
++            action = self.temporal_ensembler.update(actions)
++            return action
++
++        return actions[:, :self.config.n_action_steps]
++
+     def forward(self, batch: dict[str, Tensor], noise=None, time=None) -> dict[str, Tensor]:
+         """Do a full training forward pass to compute the loss"""
+         if self.config.adapt_to_pi_aloha:
+@@ -562,6 +614,97 @@ class SmolVLAPolicy(PreTrainedPolicy):
+         return actions
+ 
+ 
++class SmolVLATemporalEnsembler:
++    def __init__(self, temporal_ensemble_coeff: float, chunk_size: int) -> None:
++        """Temporal ensembling as described in Algorithm 2 of https://huggingface.co/papers/2304.13705.
++
++        The weights are calculated as wᵢ = exp(-temporal_ensemble_coeff * i) where w₀ is the oldest action.
++        They are then normalized to sum to 1 by dividing by Σwᵢ. Here's some intuition around how the
++        coefficient works:
++            - Setting it to 0 uniformly weighs all actions.
++            - Setting it positive gives more weight to older actions.
++            - Setting it negative gives more weight to newer actions.
++        NOTE: The default value for `temporal_ensemble_coeff` used by the original ACT work is 0.01. This
++        results in older actions being weighed more highly than newer actions (the experiments documented in
++        https://github.com/huggingface/lerobot/pull/319 hint at why highly weighing new actions might be
++        detrimental: doing so aggressively may diminish the benefits of action chunking).
++
++        Here we use an online method for computing the average rather than caching a history of actions in
++        order to compute the average offline. For a simple 1D sequence it looks something like:
++
++        ```
++        import torch
++
++        seq = torch.linspace(8, 8.5, 100)
++        print(seq)
++
++        m = 0.01
++        exp_weights = torch.exp(-m * torch.arange(len(seq)))
++        print(exp_weights)
++
++        # Calculate offline
++        avg = (exp_weights * seq).sum() / exp_weights.sum()
++        print("offline", avg)
++
++        # Calculate online
++        for i, item in enumerate(seq):
++            if i == 0:
++                avg = item
++                continue
++            avg *= exp_weights[:i].sum()
++            avg += item * exp_weights[i]
++            avg /= exp_weights[:i+1].sum()
++        print("online", avg)
++        ```
++        """
++        self.chunk_size = chunk_size
++        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size))
++        self.ensemble_weights_cumsum = torch.cumsum(self.ensemble_weights, dim=0)
++        self.reset()
++
++    def reset(self):
++        """Resets the online computation variables."""
++        self.ensembled_actions = None
++        # (chunk_size,) count of how many actions are in the ensemble for each time step in the sequence.
++        self.ensembled_actions_count = None
++
++    def update(self, actions: Tensor) -> Tensor:
++        """
++        Takes a (batch, chunk_size, action_dim) sequence of actions, update the temporal ensemble for all
++        time steps, and pop/return the next batch of actions in the sequence.
++        """
++        self.ensemble_weights = self.ensemble_weights.to(device=actions.device)
++        self.ensemble_weights_cumsum = self.ensemble_weights_cumsum.to(device=actions.device)
++        if self.ensembled_actions is None:
++            # Initializes `self._ensembled_action` to the sequence of actions predicted during the first
++            # time step of the episode.
++            self.ensembled_actions = actions.clone()
++            # Note: The last dimension is unsqueeze to make sure we can broadcast properly for tensor
++            # operations later.
++            self.ensembled_actions_count = torch.ones(
++                (self.chunk_size, 1), dtype=torch.long, device=self.ensembled_actions.device
++            )
++        else:
++            # self.ensembled_actions will have shape (batch_size, chunk_size - 1, action_dim). Compute
++            # the online update for those entries.
++            self.ensembled_actions *= self.ensemble_weights_cumsum[self.ensembled_actions_count - 1]
++            self.ensembled_actions += actions[:, :-1] * self.ensemble_weights[self.ensembled_actions_count]
++            self.ensembled_actions /= self.ensemble_weights_cumsum[self.ensembled_actions_count]
++            self.ensembled_actions_count = torch.clamp(self.ensembled_actions_count + 1, max=self.chunk_size)
++            # The last action, which has no prior online average, needs to get concatenated onto the end.
++            self.ensembled_actions = torch.cat([self.ensembled_actions, actions[:, -1:]], dim=1)
++            self.ensembled_actions_count = torch.cat(
++                [self.ensembled_actions_count, torch.ones_like(self.ensembled_actions_count[-1:])]
++            )
++        # "Consume" the first action.
++        action, self.ensembled_actions, self.ensembled_actions_count = (
++            self.ensembled_actions[:, 0],
++            self.ensembled_actions[:, 1:],
++            self.ensembled_actions_count[1:],
++        )
++        return action
++
++
+ def pad_tensor(tensor, max_len, pad_value=0):
+     """
+     Efficiently pads a tensor along sequence dimension to match max_len.
+diff --git a/lerobot/common/policies/supertiny/configuration_supertiny.py b/lerobot/common/policies/supertiny/configuration_supertiny.py
+new file mode 100644
+index 000000000..ad92465e3
+--- /dev/null
++++ b/lerobot/common/policies/supertiny/configuration_supertiny.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python
++# Copyright (c) Your Name. All rights reserved.
++from dataclasses import dataclass, field
++from lerobot.common.optim.optimizers import AdamWConfig
++from lerobot.configs.policies import PreTrainedConfig
++from lerobot.configs.types import NormalizationMode
++
++@PreTrainedConfig.register_subclass("supertiny")
++@dataclass
++class SuperTinyConfig(PreTrainedConfig):
++    """
++    Configuration for SuperTiny: a lightweight VLA policy using ResNet + MLP + Transformer Decoder.
++    - No VAE
++    - No encoder (only decoder)
++    - Non-autoregressive action chunk prediction
++    """
++    # Input / output structure
++    n_obs_steps: int = 1
++    chunk_size: int = 30
++    n_action_steps: int = 30
++    normalization_mapping: dict[str, NormalizationMode] = field(
++        default_factory=lambda: {
++            "VISUAL": NormalizationMode.MEAN_STD,
++            "STATE": NormalizationMode.MEAN_STD,
++            "ACTION": NormalizationMode.MEAN_STD,
++        }
++    )
++    # Vision backbone
++    vision_backbone: str = "resnet18"
++    pretrained_backbone_weights: str | None = "ResNet18_Weights.IMAGENET1K_V1"
++    replace_final_stride_with_dilation: bool = False
++    use_image_pos_embedding: bool = False
++    # State MLP
++    state_hidden_dims: list[int] = field(default_factory=lambda: [128])
++    # Transformer Decoder
++    dim_model: int = 128
++    n_heads: int = 8
++    dim_feedforward: int = 512
++    feedforward_activation: str = "relu"
++    n_decoder_layers: int = 4
++    pre_norm: bool = True
++    dropout: float = 0.1
++    decoder_self_attn_causal: bool = False
++    # Query position encoding: "none", "sinusoidal", or "learnable"
++    query_pos_encoding: str = "sinusoidal"
++    # Inference.
++    # temporal ensembling is enabled if set to 0.01.
++    temporal_ensemble_coeff: float | None = None
++    # Optimization
++    optimizer_lr: float = 1e-5
++    optimizer_weight_decay: float = 1e-4
++    optimizer_lr_backbone: float = 1e-5
++
++    def __post_init__(self):
++        super().__post_init__()
++        if not self.vision_backbone.startswith("resnet"):
++            raise ValueError(f"`vision_backbone` must be a ResNet variant. Got {self.vision_backbone}.")
++        if self.n_action_steps > self.chunk_size:
++            raise ValueError(f"`n_action_steps` ({self.n_action_steps}) > `chunk_size` ({self.chunk_size})")
++        if self.n_obs_steps != 1:
++            raise ValueError(f"Only `n_obs_steps=1` is supported. Got {self.n_obs_steps}")
++        if self.query_pos_encoding not in {"none", "sinusoidal", "learnable"}:
++            raise ValueError(f"`query_pos_encoding` must be one of 'none', 'sinusoidal', 'learnable'. Got {self.query_pos_encoding}")
++
++    def get_optimizer_preset(self) -> AdamWConfig:
++        return AdamWConfig(lr=self.optimizer_lr, weight_decay=self.optimizer_weight_decay)
++
++    def get_scheduler_preset(self) -> None:
++        return None
++
++    def validate_features(self) -> None:
++        if not self.image_features and not self.env_state_feature and not self.robot_state_feature:
++            raise ValueError("At least one observation modality (image, env_state, or robot_state) is required.")
++
++    @property
++    def observation_delta_indices(self) -> None:
++        return None
++
++    @property
++    def action_delta_indices(self) -> list:
++        return list(range(self.chunk_size))
++
++    @property
++    def reward_delta_indices(self) -> None:
++        return None
+\ No newline at end of file
+diff --git a/lerobot/common/policies/supertiny/modeling_supertiny.py b/lerobot/common/policies/supertiny/modeling_supertiny.py
+new file mode 100644
+index 000000000..13602aa63
+--- /dev/null
++++ b/lerobot/common/policies/supertiny/modeling_supertiny.py
+@@ -0,0 +1,515 @@
++#!/usr/bin/env python
++# Copyright (c) Your Name. All rights reserved.
++import math
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++import torchvision
++from torch import Tensor
++from collections import deque
++from typing import Callable
++import einops
++from torchvision.models._utils import IntermediateLayerGetter
++from torchvision.ops.misc import FrozenBatchNorm2d
++from lerobot.common.policies.supertiny.configuration_supertiny import SuperTinyConfig
++from lerobot.common.policies.normalize import Normalize, Unnormalize
++from lerobot.common.policies.pretrained import PreTrainedPolicy
++
++
++class SuperTinyPolicy(PreTrainedPolicy):
++    config_class = SuperTinyConfig
++    name = "supertiny"
++
++    def __init__(
++        self,
++        config: SuperTinyConfig,
++        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
++    ):
++        super().__init__(config)
++        config.validate_features()
++        self.config = config
++        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
++        self.normalize_targets = Normalize(config.output_features, config.normalization_mapping, dataset_stats)
++        self.unnormalize_outputs = Unnormalize(config.output_features, config.normalization_mapping, dataset_stats)
++        self.model = SuperTinyModel(config)
++        if config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler = SuperTinyTemporalEnsembler(config.temporal_ensemble_coeff, config.n_action_steps)
++        self.reset()
++
++    def get_optim_params(self) -> list:
++        return [
++            {
++                "params": [
++                    p for n, p in self.named_parameters()
++                    if not n.startswith("model.backbone") and p.requires_grad
++                ]
++            },
++            {
++                "params": [
++                    p for n, p in self.named_parameters()
++                    if n.startswith("model.backbone") and p.requires_grad
++                ],
++                "lr": self.config.optimizer_lr_backbone,
++            },
++        ]
++
++    def reset(self):
++        if self.config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler.reset()
++        else:
++            self._action_queue = deque([], maxlen=self.config.n_action_steps)
++
++    @torch.no_grad
++    def select_action(self, batch: dict[str, Tensor], custom: bool = False) -> Tensor:
++        if custom:
++            return self.select_action_custom(batch)
++        self.eval()
++        batch = self.normalize_inputs(batch)
++        if self.config.image_features:
++            batch = dict(batch)
++            batch["observation.images"] = [batch[key] for key in self.config.image_features]
++        if len(self._action_queue) == 0:
++            actions = self.model(batch)[:, : self.config.n_action_steps]  # (B, T, A)
++            actions = self.unnormalize_outputs({"action": actions})["action"]
++            self._action_queue.extend(actions.transpose(0, 1))  # (T, B, A)
++        return self._action_queue.popleft()
++
++    def select_action_custom(self, batch: dict[str, Tensor]) -> Tensor:
++        self.eval()
++        batch = self.normalize_inputs(batch)
++        if self.config.image_features:
++            batch = dict(batch)
++            batch["observation.images"] = [batch[key] for key in self.config.image_features]
++        actions = self.model(batch)[:, : self.config.n_action_steps]  # (B, T, A)
++        actions = self.unnormalize_outputs({"action": actions})["action"]
++        # If we are doing temporal ensembling, do online updates where we keep track of the number of actions
++        # we are ensembling over.
++        if self.config.temporal_ensemble_coeff is not None:
++            action = self.temporal_ensembler.update(actions)
++            return action
++        return actions
++
++    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
++        batch = self.normalize_inputs(batch)
++        if self.config.image_features:
++            batch = dict(batch)
++            batch["observation.images"] = [batch[key] for key in self.config.image_features]
++        batch = self.normalize_targets(batch)
++        actions_hat = self.model(batch)
++        loss = F.l1_loss(batch["action"], actions_hat, reduction="none")
++        if "action_is_pad" in batch:
++            loss = loss * (~batch["action_is_pad"].unsqueeze(-1))
++        loss = loss.mean()
++        return loss, {"loss": loss.item()}
++
++
++class SuperTinyTemporalEnsembler:
++    def __init__(self, temporal_ensemble_coeff: float, chunk_size: int) -> None:
++        """Temporal ensembling as described in Algorithm 2 of https://huggingface.co/papers/2304.13705.
++        The weights are calculated as wᵢ = exp(-temporal_ensemble_coeff * i) where w₀ is the oldest action.
++        They are then normalized to sum to 1 by dividing by Σwᵢ. Here's some intuition around how the
++        coefficient works:
++            - Setting it to 0 uniformly weighs all actions.
++            - Setting it positive gives more weight to older actions.
++            - Setting it negative gives more weight to newer actions.
++        NOTE: The default value for `temporal_ensemble_coeff` used by the original ACT work is 0.01. This
++        results in older actions being weighed more highly than newer actions (the experiments documented in
++        https://github.com/huggingface/lerobot/pull/319 hint at why highly weighing new actions might be
++        detrimental: doing so aggressively may diminish the benefits of action chunking).
++        Here we use an online method for computing the average rather than caching a history of actions in
++        order to compute the average offline. For a simple 1D sequence it looks something like:
++        ```
++        import torch
++        seq = torch.linspace(8, 8.5, 100)
++        print(seq)
++        m = 0.01
++        exp_weights = torch.exp(-m * torch.arange(len(seq)))
++        print(exp_weights)
++        # Calculate offline
++        avg = (exp_weights * seq).sum() / exp_weights.sum()
++        print("offline", avg)
++        # Calculate online
++        for i, item in enumerate(seq):
++            if i == 0:
++                avg = item
++                continue
++            avg *= exp_weights[:i].sum()
++            avg += item * exp_weights[i]
++            avg /= exp_weights[:i+1].sum()
++        print("online", avg)
++        ```
++        """
++        self.chunk_size = chunk_size
++        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size))
++        self.ensemble_weights_cumsum = torch.cumsum(self.ensemble_weights, dim=0)
++        self.reset()
++
++    def reset(self):
++        """Resets the online computation variables."""
++        self.ensembled_actions = None
++        # (chunk_size,) count of how many actions are in the ensemble for each time step in the sequence.
++        self.ensembled_actions_count = None
++
++    def update(self, actions: Tensor) -> Tensor:
++        """
++        Takes a (batch, chunk_size, action_dim) sequence of actions, update the temporal ensemble for all
++        time steps, and pop/return the next batch of actions in the sequence.
++        """
++        self.ensemble_weights = self.ensemble_weights.to(device=actions.device)
++        self.ensemble_weights_cumsum = self.ensemble_weights_cumsum.to(device=actions.device)
++        if self.ensembled_actions is None:
++            # Initializes `self._ensembled_action` to the sequence of actions predicted during the first
++            # time step of the episode.
++            self.ensembled_actions = actions.clone()
++            # Note: The last dimension is unsqueeze to make sure we can broadcast properly for tensor
++            # operations later.
++            self.ensembled_actions_count = torch.ones(
++                (self.chunk_size, 1), dtype=torch.long, device=self.ensembled_actions.device
++            )
++        else:
++            # self.ensembled_actions will have shape (batch_size, chunk_size - 1, action_dim). Compute
++            # the online update for those entries.
++            self.ensembled_actions *= self.ensemble_weights_cumsum[self.ensembled_actions_count - 1]
++            self.ensembled_actions += actions[:, :-1] * self.ensemble_weights[self.ensembled_actions_count]
++            self.ensembled_actions /= self.ensemble_weights_cumsum[self.ensembled_actions_count]
++            self.ensembled_actions_count = torch.clamp(self.ensembled_actions_count + 1, max=self.chunk_size)
++            # The last action, which has no prior online average, needs to get concatenated onto the end.
++            self.ensembled_actions = torch.cat([self.ensembled_actions, actions[:, -1:]], dim=1)
++            self.ensembled_actions_count = torch.cat(
++                [self.ensembled_actions_count, torch.ones_like(self.ensembled_actions_count[-1:])]
++            )
++        # "Consume" the first action.
++        action, self.ensembled_actions, self.ensembled_actions_count = (
++            self.ensembled_actions[:, 0],
++            self.ensembled_actions[:, 1:],
++            self.ensembled_actions_count[1:],
++        )
++        return action
++
++
++class SinusoidalPositionEmbedding2d(nn.Module):
++    """2D sinusoidal positional embeddings similar to what's presented in Attention Is All You Need.
++
++    The variation is that the position indices are normalized in [0, 2π] (not quite: the lower bound is 1/H
++    for the vertical direction, and 1/W for the horizontal direction.
++    """
++
++    def __init__(self, dimension: int):
++        """
++        Args:
++            dimension: The desired dimension of the embeddings.
++        """
++        super().__init__()
++        self.dimension = dimension
++        self._two_pi = 2 * math.pi
++        self._eps = 1e-6
++        # Inverse "common ratio" for the geometric progression in sinusoid frequencies.
++        self._temperature = 10000
++
++    def forward(self, x: Tensor) -> Tensor:
++        """
++        Args:
++            x: A (B, C, H, W) batch of 2D feature map to generate the embeddings for.
++        Returns:
++            A (1, C, H, W) batch of corresponding sinusoidal positional embeddings.
++        """
++        not_mask = torch.ones_like(x[0, :1])  # (1, H, W)
++        # Note: These are like range(1, H+1) and range(1, W+1) respectively, but in most implementations
++        # they would be range(0, H) and range(0, W). Keeping it at as is to match the original code.
++        y_range = not_mask.cumsum(1, dtype=torch.float32)
++        x_range = not_mask.cumsum(2, dtype=torch.float32)
++
++        # "Normalize" the position index such that it ranges in [0, 2π].
++        # Note: Adding epsilon on the denominator should not be needed as all values of y_embed and x_range
++        # are non-zero by construction. This is an artifact of the original code.
++        y_range = y_range / (y_range[:, -1:, :] + self._eps) * self._two_pi
++        x_range = x_range / (x_range[:, :, -1:] + self._eps) * self._two_pi
++
++        inverse_frequency = self._temperature ** (
++            2 * (torch.arange(self.dimension, dtype=torch.float32, device=x.device) // 2) / self.dimension
++        )
++
++        x_range = x_range.unsqueeze(-1) / inverse_frequency  # (1, H, W, 1)
++        y_range = y_range.unsqueeze(-1) / inverse_frequency  # (1, H, W, 1)
++
++        # Note: this stack then flatten operation results in interleaved sine and cosine terms.
++        # pos_embed_x and pos_embed_y are (1, H, W, C // 2).
++        pos_embed_x = torch.stack((x_range[..., 0::2].sin(), x_range[..., 1::2].cos()), dim=-1).flatten(3)
++        pos_embed_y = torch.stack((y_range[..., 0::2].sin(), y_range[..., 1::2].cos()), dim=-1).flatten(3)
++        pos_embed = torch.cat((pos_embed_y, pos_embed_x), dim=3).permute(0, 3, 1, 2)  # (1, C, H, W)
++
++        return pos_embed
++
++
++class SuperTinyModel(nn.Module):
++    '''
++                                            SuperTinyPolicy Architecture (Modified)
++                            (Queries = Position Embedding; Memory = [State; Image Tokens])
++                    ┌─────────────────────┐                                           ┌─────────────────────┐
++                    │   Input Images      │                                           │   Input State       │
++                    │   (3 × 256 × 256)   │                                           │   (26,)             │
++                    └──────────┬──────────┘                                           └──────────┬──────────┘
++                                │                                                                   │
++                                ▼                                                                   ▼
++                    ┌─────────────────────┐                                           ┌─────────────────────┐
++                    │   ResNet Backbone   │                                           │   State MLP         │
++                    │   (e.g. ResNet18)   │                                           │   [26 → ... → 128]  │
++                    │   → feat (512,8,8)  │                                           │   → emb (128,)      │
++                    └──────────┬──────────┘                                           └──────────┬──────────┘
++                                │                                                                   │
++                                ▼                                                                   │
++                    ┌─────────────────────┐                                                       │
++                    │   1×1 Conv          │                                                       │
++                    │   512 → 128         │                                                       │
++                    │   → (128,8,8)       │                                                       │
++                    └──────────┬──────────┘                                                       │
++                                │                                                                   │
++                                ▼ (reshape → tokens)                                                │
++                    ┌───────────────────────────────────────┐        ┌────────────────────────────▼───────────────────────┐
++                    │   Image Tokens                        │        │            State Token                             │
++                    │   (64, B, 128)                        │        │            (1, B, 128)                             │
++                    │   ← 8×8 from each camera              │        │                                                    │
++                    └───────────────────────┬───────────────┘        └────────────────────────────┬───────────────────────┘
++                                            │                                                     │
++                                            └───────────────────────┐   ┌─────────────────────────┘
++                                                                    ▼   ▼
++                                                    ┌───────────────────────────────────────┐
++                                                    │        Conditioning Memory            │
++                                                    │        (65, B, 128)                   │
++                                                    │        = [state; img_tokens]          │
++                                                    └───────────────────────────────────────┘
++                                                                        │
++                                                                        │  (cross-attention context)
++                                                                        ▼
++                                                    ┌───────────────────────────────────────┐
++                                                    │        Queries = Position Embedding   │
++                                                    │        ("sinusoidal" or "learnable")  │
++                                                    │        (T=chunk_size, B, 128)         │
++                                                    └───────────────────────┬───────────────┘
++                                                                            │
++                                                    ┌───────────────────────▼───────────────┐
++                                                    │      SuperTiny Decoder (L layers)     │
++                                                    │   ┌───────────────────────────────┐   │
++                                                    │   │  Self-Att → Cross-Att → FFN   │   │
++                                                    │   └───────────────────────────────┘   │
++                                                    └───────────────────────┬───────────────┘
++                                                                            │
++                                                    ┌───────────────────────▼───────────────┐
++                                                    │        Action Head                    │
++                                                    │        Linear(128 → A)                │
++                                                    │        → (B, T, A)                    │
++                                                    └───────────────────────┬───────────────┘
++                                                                            │
++                                                                            ▼
++                                                                Predicted Action Chunk
++                                                                    (e.g. T=30, A=14)
++    '''
++
++    def __init__(self, config: SuperTinyConfig):
++        super().__init__()
++        self.config = config
++        # ---- Image Backbone ----
++        if config.image_features:
++            resnet = getattr(torchvision.models, config.vision_backbone)(
++                weights=config.pretrained_backbone_weights,
++                norm_layer=FrozenBatchNorm2d,
++                replace_stride_with_dilation=[False, False, config.replace_final_stride_with_dilation],
++            )
++            self.backbone = IntermediateLayerGetter(resnet, return_layers={"layer4": "feat"})
++            in_channels = resnet.fc.in_features
++            self.img_proj = nn.Conv2d(in_channels, config.dim_model, kernel_size=1)
++            if config.use_image_pos_embedding:
++                self.img_pos_embed = SinusoidalPositionEmbedding2d(config.dim_model // 2)
++            else:
++                self.img_pos_embed = None
++        # ---- State MLP ----
++        state_dim = 0
++        if config.robot_state_feature:
++            state_dim += config.robot_state_feature.shape[0]
++        if config.env_state_feature:
++            state_dim += config.env_state_feature.shape[0]
++        if state_dim > 0:
++            layers = []
++            dims = [state_dim] + config.state_hidden_dims + [config.dim_model]
++            for i in range(len(dims) - 1):
++                layers.append(nn.Linear(dims[i], dims[i + 1]))
++                if i < len(dims) - 2:
++                    layers.append(nn.ReLU())
++            self.state_proj = nn.Sequential(*layers)
++        else:
++            self.state_proj = None
++
++        # ---- Position Embedding for Queries ----
++        self.chunk_size = config.chunk_size
++        self.dim_model = config.dim_model
++
++        if config.query_pos_encoding == "sinusoidal":
++            self.register_buffer("pos_emb", self._build_sinusoidal_pos_embedding())
++        elif config.query_pos_encoding == "learnable":
++            self.pos_emb = nn.Parameter(torch.zeros(config.chunk_size, config.dim_model))
++            nn.init.normal_(self.pos_emb, std=0.02)
++        elif config.query_pos_encoding == "none":
++            self.pos_emb = None
++        else:
++            raise ValueError(f"Unknown query_pos_encoding: {config.query_pos_encoding}")
++
++        # ---- Transformer Decoder ----
++        self.decoder = SuperTinyDecoder(config)
++        # ---- Action Head ----
++        self.action_head = nn.Linear(config.dim_model, config.action_feature.shape[0])
++        self._reset_parameters()
++
++    def _build_sinusoidal_pos_embedding(self):
++        position = torch.arange(self.chunk_size, dtype=torch.float32).unsqueeze(1)
++        div_term = torch.exp(torch.arange(0, self.dim_model, 2, dtype=torch.float32) * (-torch.log(torch.tensor(10000.0)) / self.dim_model))
++        pe = torch.zeros(self.chunk_size, self.dim_model)
++        pe[:, 0::2] = torch.sin(position * div_term)
++        pe[:, 1::2] = torch.cos(position * div_term)
++        return pe  # (T, D)
++
++    def _reset_parameters(self):
++        for p in self.decoder.parameters():
++            if p.dim() > 1:
++                nn.init.xavier_uniform_(p)
++        nn.init.xavier_uniform_(self.action_head.weight)
++
++    def forward(self, batch: dict[str, Tensor]) -> Tensor:
++        B = self._get_batch_size(batch)
++
++        # --- Image tokens ---
++        img_tokens = []
++        if self.config.image_features:
++            for img in batch["observation.images"]:
++                feat = self.backbone(img)["feat"]  # (B, C, H, W)
++                feat = self.img_proj(feat)         # (B, D, H, W)
++                if self.img_pos_embed is not None:
++                    pos_embed = self.img_pos_embed(feat) # (1, D, H, W)
++                    feat = feat + pos_embed              # ← 仅当启用时才加
++                feat = einops.rearrange(feat, "b d h w -> (h w) b d")
++                img_tokens.append(feat)
++            img_tokens = torch.cat(img_tokens, dim=0)  # (N_img, B, D)
++
++        # --- State token ---
++        state_tokens = []
++        if self.config.robot_state_feature:
++            state_tokens.append(batch["observation.state"])
++        if self.config.env_state_feature:
++            state_tokens.append(batch["observation.environment_state"])
++        if state_tokens:
++            state_vec = torch.cat(state_tokens, dim=-1)  # (B, S)
++            state_emb = self.state_proj(state_vec)       # (B, D)
++            state_emb = state_emb.unsqueeze(0)           # (1, B, D)
++        else:
++            state_emb = torch.empty(0, B, self.config.dim_model, device=img_tokens.device if img_tokens.numel() > 0 else torch.device('cpu'))
++
++        # --- Memory: [state; img_tokens] ---
++        if img_tokens.numel() > 0 and state_emb.numel() > 0:
++            memory = torch.cat([state_emb, img_tokens], dim=0)
++        elif img_tokens.numel() > 0:
++            memory = img_tokens
++        elif state_emb.numel() > 0:
++            memory = state_emb
++        else:
++            raise ValueError("No observation provided.")
++
++        # --- Queries ---
++        if self.pos_emb is not None:
++            queries = self.pos_emb.unsqueeze(1).expand(-1, B, -1)  # (T, B, D)
++        else:
++            queries = torch.zeros(
++                (self.config.chunk_size, B, self.config.dim_model),
++                device=memory.device,
++                dtype=memory.dtype,
++            )
++
++        # --- Transformer decoder ---
++        decoder_out = self.decoder(queries, memory)  # (T, B, D)
++
++        # --- Action prediction ---
++        actions = self.action_head(decoder_out.transpose(0, 1))  # (B, T, A)
++        return actions
++
++    def _get_batch_size(self, batch):
++        if "observation.images" in batch:
++            return batch["observation.images"][0].shape[0]
++        elif "observation.state" in batch:
++            return batch["observation.state"].shape[0]
++        elif "observation.environment_state" in batch:
++            return batch["observation.environment_state"].shape[0]
++        else:
++            raise ValueError("Cannot infer batch size from batch keys.")
++
++
++class SuperTinyDecoderLayer(nn.Module):
++    def __init__(self, config: SuperTinyConfig):
++        super().__init__()
++        self.self_attn = nn.MultiheadAttention(config.dim_model, config.n_heads, dropout=config.dropout)
++        self.cross_attn = nn.MultiheadAttention(config.dim_model, config.n_heads, dropout=config.dropout)
++        self.linear1 = nn.Linear(config.dim_model, config.dim_feedforward)
++        self.dropout = nn.Dropout(config.dropout)
++        self.linear2 = nn.Linear(config.dim_feedforward, config.dim_model)
++        self.norm1 = nn.LayerNorm(config.dim_model)
++        self.norm2 = nn.LayerNorm(config.dim_model)
++        self.norm3 = nn.LayerNorm(config.dim_model)
++        self.dropout1 = nn.Dropout(config.dropout)
++        self.dropout2 = nn.Dropout(config.dropout)
++        self.dropout3 = nn.Dropout(config.dropout)
++        self.activation = get_activation_fn(config.feedforward_activation)
++        self.pre_norm = config.pre_norm
++        self.causal = config.decoder_self_attn_causal
++        self._chunk_size = config.chunk_size           # ← 用于构建 mask
++
++    def forward(self, tgt, memory):
++        # Self-attention
++        residual = tgt
++        if self.pre_norm:
++            tgt = self.norm1(tgt)      
++        # 构建 causal mask（仅在需要时）
++        attn_mask = None
++        if self.causal:
++            T = tgt.shape[0]  # 应等于 chunk_size
++            # 生成上三角 mask（True 表示屏蔽）
++            attn_mask = torch.triu(torch.ones(T, T, dtype=torch.bool, device=tgt.device), diagonal=1)
++        tgt = self.self_attn(tgt, tgt, tgt, attn_mask=attn_mask)[0]
++        tgt = residual + self.dropout1(tgt)
++        if not self.pre_norm:
++            tgt = self.norm1(tgt)
++        # Cross-attention
++        residual = tgt
++        if self.pre_norm:
++            tgt = self.norm2(tgt)
++        tgt = self.cross_attn(tgt, memory, memory)[0]
++        tgt = residual + self.dropout2(tgt)
++        if not self.pre_norm:
++            tgt = self.norm2(tgt)
++        # FFN
++        residual = tgt
++        if self.pre_norm:
++            tgt = self.norm3(tgt)
++        tgt = self.linear2(self.dropout(self.activation(self.linear1(tgt))))
++        tgt = residual + self.dropout3(tgt)
++        if not self.pre_norm:
++            tgt = self.norm3(tgt)
++        return tgt
++
++
++class SuperTinyDecoder(nn.Module):
++    def __init__(self, config: SuperTinyConfig):
++        super().__init__()
++        self.layers = nn.ModuleList([SuperTinyDecoderLayer(config) for _ in range(config.n_decoder_layers)])
++        self.norm = nn.LayerNorm(config.dim_model) if config.pre_norm else None
++
++    def forward(self, tgt, memory):
++        for layer in self.layers:
++            tgt = layer(tgt, memory)
++        if self.norm is not None:
++            tgt = self.norm(tgt)
++        return tgt
++
++
++def get_activation_fn(activation: str) -> Callable:
++    if activation == "relu":
++        return F.relu
++    if activation == "gelu":
++        return F.gelu
++    raise RuntimeError(f"Unsupported activation: {activation}")
+diff --git a/lerobot/common/policies/supertinylang/configuration_supertinylang.py b/lerobot/common/policies/supertinylang/configuration_supertinylang.py
+new file mode 100644
+index 000000000..2f73e3415
+--- /dev/null
++++ b/lerobot/common/policies/supertinylang/configuration_supertinylang.py
+@@ -0,0 +1,120 @@
++#!/usr/bin/env python
++# Copyright (c) Your Name. All rights reserved.
++from dataclasses import dataclass, field
++from lerobot.common.optim.optimizers import AdamWConfig
++from lerobot.configs.policies import PreTrainedConfig
++from lerobot.configs.types import NormalizationMode
++
++@PreTrainedConfig.register_subclass("supertinylang")
++@dataclass
++class SuperTinyLangConfig(PreTrainedConfig):
++    """
++    Configuration for SuperTinyLang: a lightweight VLA policy using ResNet + MLP + Language + Transformer Decoder.
++    - No VAE
++    - No encoder (only decoder)
++    - Non-autoregressive action chunk prediction
++    - Incorporates language input via a transformer-based encoder (e.g., T5).
++    """
++    # Input / output structure
++    n_obs_steps: int = 1
++    chunk_size: int = 30
++    n_action_steps: int = 30
++    normalization_mapping: dict[str, NormalizationMode] = field(
++        default_factory=lambda: {
++            "VISUAL": NormalizationMode.MEAN_STD,
++            "STATE": NormalizationMode.MEAN_STD,
++            "ACTION": NormalizationMode.MEAN_STD,
++        }
++    )
++
++    # Vision backbone
++    vision_backbone: str = "resnet18"
++    pretrained_backbone_weights: str | None = "ResNet18_Weights.IMAGENET1K_V1"
++    replace_final_stride_with_dilation: bool = False
++    use_image_pos_embedding: bool = False
++
++    # State MLP
++    state_hidden_dims: list[int] = field(default_factory=lambda: [128])
++
++    # Language Encoder (Specifically T5)
++    # Use a pre-trained transformer model like T5
++    language_backbone: str = "t5-small" # Changed to T5-small
++    freeze_language_backbone: bool = True # Whether to freeze the pre-trained weights
++    language_projection_dim: int | None = 128 # Project language features to this dim. If None, use backbone's hidden size.
++
++    # Language Tokenization
++    tokenizer_max_length: int = 48 # Maximum length for tokenized language input
++    pad_language_to: str = "max_length" # How to pad language tokens: "max_length", "longest", or None
++
++    # Transformer Decoder (shared for visual/state/lang -> action)
++    dim_model: int = 128
++    n_heads: int = 8
++    dim_feedforward: int = 512
++    feedforward_activation: str = "relu"
++    n_decoder_layers: int = 4
++    pre_norm: bool = True
++    dropout: float = 0.1
++    decoder_self_attn_causal: bool = False
++
++    # Query position encoding: "none", "sinusoidal", or "learnable"
++    query_pos_encoding: str = "sinusoidal"
++
++    # Inference.
++    # temporal ensembling is enabled if set to 0.01.
++    temporal_ensemble_coeff: float | None = None
++
++    # Optimization
++    optimizer_lr: float = 1e-5
++    optimizer_weight_decay: float = 1e-4
++    optimizer_lr_backbone: float = 1e-5
++    # New: Learning rate for the language backbone if unfrozen
++    optimizer_lr_language_backbone: float = 1e-6
++
++    def __post_init__(self):
++        super().__post_init__()
++        if not self.vision_backbone.startswith("resnet"):
++            raise ValueError(f"`vision_backbone` must be a ResNet variant. Got {self.vision_backbone}.")
++
++        if self.n_action_steps > self.chunk_size:
++            raise ValueError(f"`n_action_steps` ({self.n_action_steps}) > `chunk_size` ({self.chunk_size})")
++
++        if self.n_obs_steps != 1:
++            raise ValueError(f"Only `n_obs_steps=1` is supported. Got {self.n_obs_steps}")
++
++        if self.query_pos_encoding not in {"none", "sinusoidal", "learnable"}:
++            raise ValueError(f"`query_pos_encoding` must be one of 'none', 'sinusoidal', 'learnable'. Got {self.query_pos_encoding}")
++
++        # Validate language backbone configuration
++        if not isinstance(self.language_backbone, str) or not self.language_backbone:
++            raise ValueError(f"`language_backbone` must be a non-empty string. Got {self.language_backbone}.")
++
++        if self.language_projection_dim is not None and self.language_projection_dim <= 0:
++            raise ValueError(f"`language_projection_dim` must be positive or None. Got {self.language_projection_dim}.")
++
++        if self.pad_language_to not in {"max_length", "longest", None}:
++            raise ValueError(f"`pad_language_to` must be 'max_length', 'longest', or None. Got {self.pad_language_to}.")
++
++
++    def get_optimizer_preset(self) -> AdamWConfig:
++        return AdamWConfig(lr=self.optimizer_lr, weight_decay=self.optimizer_weight_decay)
++
++    def get_scheduler_preset(self) -> None:
++        return None
++
++    def validate_features(self) -> None:
++        # Modified to require language input
++        if not self.image_features and not self.env_state_feature and not self.robot_state_feature:
++            raise ValueError("At least one observation modality (image, env_state, or robot_state) is required.")
++        # Language feature is implicitly required by the model type
++
++    @property
++    def observation_delta_indices(self) -> None:
++        return None
++
++    @property
++    def action_delta_indices(self) -> list:
++        return list(range(self.chunk_size))
++
++    @property
++    def reward_delta_indices(self) -> None:
++        return None
+diff --git a/lerobot/common/policies/supertinylang/modeling_supertinylang.py b/lerobot/common/policies/supertinylang/modeling_supertinylang.py
+new file mode 100644
+index 000000000..adf743077
+--- /dev/null
++++ b/lerobot/common/policies/supertinylang/modeling_supertinylang.py
+@@ -0,0 +1,667 @@
++#!/usr/bin/env python
++# Copyright (c) Your Name. All rights reserved.
++import math
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++import torchvision
++from torch import Tensor
++from collections import deque
++from typing import Callable
++import einops
++from transformers import T5EncoderModel, T5Tokenizer # Import T5 specific classes
++from torchvision.models._utils import IntermediateLayerGetter
++from torchvision.ops.misc import FrozenBatchNorm2d
++from lerobot.common.policies.supertinylang.configuration_supertinylang import SuperTinyLangConfig
++from lerobot.common.policies.normalize import Normalize, Unnormalize
++from lerobot.common.policies.pretrained import PreTrainedPolicy
++
++class SuperTinyLangPolicy(PreTrainedPolicy):
++    config_class = SuperTinyLangConfig
++    name = "supertinylang"
++
++    def __init__(
++        self,
++        config: SuperTinyLangConfig,
++        dataset_stats: dict[str, dict[str, Tensor]] | None = None,
++    ):
++        super().__init__(config)
++        config.validate_features()
++        self.config = config
++
++        # Initialize normalization modules
++        # Note: Language input is typically already tokenized and doesn't need normalization here
++        self.normalize_inputs = Normalize(config.input_features, config.normalization_mapping, dataset_stats)
++        self.normalize_targets = Normalize(config.output_features, config.normalization_mapping, dataset_stats)
++        self.unnormalize_outputs = Unnormalize(config.output_features, config.normalization_mapping, dataset_stats)
++
++        # Initialize language tokenizer in the Policy
++        self.language_tokenizer = T5Tokenizer.from_pretrained(config.language_backbone)
++
++        self.model = SuperTinyLangModel(config)
++
++        if config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler = SuperTinyLangTemporalEnsembler(config.temporal_ensemble_coeff, config.n_action_steps)
++
++        self.reset()
++
++    def get_optim_params(self) -> list:
++        params = [
++            {
++                "params": [
++                    p for n, p in self.named_parameters()
++                    if not n.startswith("model.backbone") and not n.startswith("model.lang_encoder") and p.requires_grad
++                ]
++            },
++            {
++                "params": [
++                    p for n, p in self.named_parameters()
++                    if n.startswith("model.backbone") and p.requires_grad
++                ],
++                "lr": self.config.optimizer_lr_backbone,
++            },
++        ]
++        # Add language encoder parameters if not frozen
++        if not self.config.freeze_language_backbone:
++            params.append({
++                "params": [
++                    p for n, p in self.named_parameters()
++                    if n.startswith("model.lang_encoder") and p.requires_grad
++                ],
++                "lr": self.config.optimizer_lr_language_backbone,
++            })
++        return params
++
++    def reset(self):
++        if self.config.temporal_ensemble_coeff is not None:
++            self.temporal_ensembler.reset()
++        else:
++            self._action_queue = deque([], maxlen=self.config.n_action_steps)
++
++    @torch.no_grad
++    def select_action(self, batch: dict[str, Tensor], custom: bool = False) -> Tensor:
++        if custom:
++            return self.select_action_custom(batch)
++        self.eval()
++        # Normalize visual/state inputs
++        batch_normalized = self.normalize_inputs(batch)
++        
++        # Prepare images if needed
++        if self.config.image_features:
++            batch_normalized = dict(batch_normalized)
++            batch_normalized["observation.images"] = [batch_normalized[key] for key in self.config.image_features]
++
++        # Prepare language tokens
++        # Assume 'task' or 'instruction' is available in the batch_normalized
++        # You might need to adjust the key name based on your dataset
++        if "task" in batch_normalized: # Use 'task' as the key, adjust if necessary
++            lang_tokens, lang_masks = self.prepare_language(batch_normalized)
++        else:
++            # Fallback if 'task' key is not present, though it should be for VLA
++            # You might need to handle this differently based on your data loader
++            raise KeyError("Language input key 'task' not found in batch_normalized. Please ensure your data loader provides the language instruction.")
++
++        if len(self._action_queue) == 0:
++            # Pass the preprocessed language tokens and masks along with normalized batch
++            actions = self.model(batch_normalized, lang_tokens, lang_masks) 
++            actions = self.unnormalize_outputs({"action": actions})["action"]
++            self._action_queue.extend(actions.transpose(0, 1))  # (T, B, A)
++
++        return self._action_queue.popleft()
++    
++    @torch.no_grad
++    def select_action_custom(self, batch: dict[str, Tensor]) -> Tensor:
++        self.eval()
++        # Normalize visual/state inputs
++        batch_normalized = self.normalize_inputs(batch)
++        
++        # Prepare images if needed
++        if self.config.image_features:
++            batch_normalized = dict(batch_normalized)
++            batch_normalized["observation.images"] = [batch_normalized[key] for key in self.config.image_features]
++
++        # Prepare language tokens
++        # Assume 'task' or 'instruction' is available in the batch_normalized
++        # You might need to adjust the key name based on your dataset
++        if "task" in batch_normalized: # Use 'task' as the key, adjust if necessary
++            lang_tokens, lang_masks = self.prepare_language(batch_normalized)
++        else:
++            # Fallback if 'task' key is not present, though it should be for VLA
++            # You might need to handle this differently based on your data loader
++            raise KeyError("Language input key 'task' not found in batch_normalized. Please ensure your data loader provides the language instruction.")
++
++        # Pass the preprocessed language tokens and masks along with normalized batch
++        actions = self.model(batch_normalized, lang_tokens, lang_masks) 
++        actions = self.unnormalize_outputs({"action": actions})["action"]
++        
++        # If we are doing temporal ensembling, do online updates where we keep track of the number of actions
++        # we are ensembling over.
++        if self.config.temporal_ensemble_coeff is not None:
++            action = self.temporal_ensembler.update(actions)
++            return action
++        return actions
++
++    def forward(self, batch: dict[str, Tensor]) -> tuple[Tensor, dict]:
++        # Normalize visual/state inputs
++        batch_normalized = self.normalize_inputs(batch)
++        
++        # Prepare images if needed
++        if self.config.image_features:
++            batch_normalized = dict(batch_normalized)
++            batch_normalized["observation.images"] = [batch_normalized[key] for key in self.config.image_features]
++
++        # Prepare language tokens (inspired by SmolVLA)
++        if "task" in batch_normalized:
++            lang_tokens, lang_masks = self.prepare_language(batch_normalized)
++        else:
++            raise KeyError("Language input key 'task' not found in batch_normalized.")
++
++        # Normalize targets (actions)
++        batch_normalized = self.normalize_targets(batch_normalized)
++
++        # Pass the preprocessed language tokens and masks along with normalized batch
++        actions_hat = self.model(batch_normalized, lang_tokens, lang_masks) 
++        
++        loss = F.l1_loss(batch_normalized["action"], actions_hat, reduction="none")
++        if "action_is_pad" in batch_normalized:
++            loss = loss * (~batch_normalized["action_is_pad"].unsqueeze(-1))
++        loss = loss.mean()
++
++        return loss, {"loss": loss.item()}
++
++    def prepare_language(self, batch) -> tuple[Tensor, Tensor]:
++        """Tokenize the text input"""
++        device = batch[list(batch.keys())[0]].device # Get device from any tensor in the batch
++        tasks = batch["task"] # Use 'task' key, adjust if necessary
++        if isinstance(tasks, str):
++            tasks = [tasks]
++        # Batch size is inferred from the state tensor, assuming it's always present
++        batch_size = batch.get("observation.state", batch.get("observation.environment_state", list(batch.values())[0])).shape[0]
++        if len(tasks) == 1:
++            tasks = [tasks[0] for _ in range(batch_size)]
++
++        # Optional: Add special suffix like SmolVLA does for VLMs
++        # tasks = [task if task.endswith("\n") else f"{task}\n" for task in tasks] # Uncomment if needed
++
++        # Tokenize
++        tokenized_prompt = self.language_tokenizer.__call__(
++            tasks,
++            padding=self.config.pad_language_to, # Use config value
++            padding_side="right", # Standard for causal models
++            max_length=self.config.tokenizer_max_length, # Use config value
++            truncation=True, # Ensure max_length is respected
++            return_tensors="pt",
++        )
++        lang_tokens = tokenized_prompt["input_ids"].to(device=device)
++        lang_masks = tokenized_prompt["attention_mask"].to(device=device, dtype=torch.bool)
++        return lang_tokens, lang_masks # Return both input_ids and attention_mask
++
++
++class SuperTinyLangTemporalEnsembler:
++    def __init__(self, temporal_ensemble_coeff: float, chunk_size: int) -> None:
++        """Temporal ensembling as described in Algorithm 2 of https://huggingface.co/papers/2304.13705.
++        The weights are calculated as wᵢ = exp(-temporal_ensemble_coeff * i) where w₀ is the oldest action.
++        They are then normalized to sum to 1 by dividing by Σwᵢ. Here's some intuition around how the
++        coefficient works:
++            - Setting it to 0 uniformly weighs all actions.
++            - Setting it positive gives more weight to older actions.
++            - Setting it negative gives more weight to newer actions.
++        NOTE: The default value for `temporal_ensemble_coeff` used by the original ACT work is 0.01. This
++        results in older actions being weighed more highly than newer actions (the experiments documented in
++        https://github.com/huggingface/lerobot/pull/319 hint at why highly weighing new actions might be
++        detrimental: doing so aggressively may diminish the benefits of action chunking).
++        Here we use an online method for computing the average rather than caching a history of actions in
++        order to compute the average offline. For a simple 1D sequence it looks something like:
++        ```
++        import torch
++        seq = torch.linspace(8, 8.5, 100)
++        print(seq)
++        m = 0.01
++        exp_weights = torch.exp(-m * torch.arange(len(seq)))
++        print(exp_weights)
++        # Calculate offline
++        avg = (exp_weights * seq).sum() / exp_weights.sum()
++        print("offline", avg)
++        # Calculate online
++        for i, item in enumerate(seq):
++            if i == 0:
++                avg = item
++                continue
++            avg *= exp_weights[:i].sum()
++            avg += item * exp_weights[i]
++            avg /= exp_weights[:i+1].sum()
++        print("online", avg)
++        ```
++        """
++        self.chunk_size = chunk_size
++        self.ensemble_weights = torch.exp(-temporal_ensemble_coeff * torch.arange(chunk_size))
++        self.ensemble_weights_cumsum = torch.cumsum(self.ensemble_weights, dim=0)
++        self.reset()
++
++    def reset(self):
++        """Resets the online computation variables."""
++        self.ensembled_actions = None
++        # (chunk_size,) count of how many actions are in the ensemble for each time step in the sequence.
++        self.ensembled_actions_count = None
++
++    def update(self, actions: Tensor) -> Tensor:
++        """
++        Takes a (batch, chunk_size, action_dim) sequence of actions, update the temporal ensemble for all
++        time steps, and pop/return the next batch of actions in the sequence.
++        """
++        self.ensemble_weights = self.ensemble_weights.to(device=actions.device)
++        self.ensemble_weights_cumsum = self.ensemble_weights_cumsum.to(device=actions.device)
++        if self.ensembled_actions is None:
++            # Initializes `self._ensembled_action` to the sequence of actions predicted during the first
++            # time step of the episode.
++            self.ensembled_actions = actions.clone()
++            # Note: The last dimension is unsqueeze to make sure we can broadcast properly for tensor
++            # operations later.
++            self.ensembled_actions_count = torch.ones(
++                (self.chunk_size, 1), dtype=torch.long, device=self.ensembled_actions.device
++            )
++        else:
++            # self.ensembled_actions will have shape (batch_size, chunk_size - 1, action_dim). Compute
++            # the online update for those entries.
++            self.ensembled_actions *= self.ensemble_weights_cumsum[self.ensembled_actions_count - 1]
++            self.ensembled_actions += actions[:, :-1] * self.ensemble_weights[self.ensembled_actions_count]
++            self.ensembled_actions /= self.ensemble_weights_cumsum[self.ensembled_actions_count]
++            self.ensembled_actions_count = torch.clamp(self.ensembled_actions_count + 1, max=self.chunk_size)
++            # The last action, which has no prior online average, needs to get concatenated onto the end.
++            self.ensembled_actions = torch.cat([self.ensembled_actions, actions[:, -1:]], dim=1)
++            self.ensembled_actions_count = torch.cat(
++                [self.ensembled_actions_count, torch.ones_like(self.ensembled_actions_count[-1:])]
++            )
++        # "Consume" the first action.
++        action, self.ensembled_actions, self.ensembled_actions_count = (
++            self.ensembled_actions[:, 0],
++            self.ensembled_actions[:, 1:],
++            self.ensembled_actions_count[1:],
++        )
++        return action
++
++class SinusoidalPositionEmbedding2d(nn.Module):
++    """2D sinusoidal positional embeddings similar to what's presented in Attention Is All You Need.
++    The variation is that the position indices are normalized in [0, 2π] (not quite: the lower bound is 1/H
++    for the vertical direction, and 1/W for the horizontal direction.
++    """
++    def __init__(self, dimension: int):
++        """
++        Args:
++            dimension: The desired dimension of the embeddings.
++        """
++        super().__init__()
++        self.dimension = dimension
++        self._two_pi = 2 * math.pi
++        self._eps = 1e-6
++        # Inverse "common ratio" for the geometric progression in sinusoid frequencies.
++        self._temperature = 10000
++
++    def forward(self, x: Tensor) -> Tensor:
++        """
++        Args:
++            x: A (B, C, H, W) batch of 2D feature map to generate the embeddings for.
++        Returns:
++            A (1, C, H, W) batch of corresponding sinusoidal positional embeddings.
++        """
++        not_mask = torch.ones_like(x[0, :1])  # (1, H, W)
++        # Note: These are like range(1, H+1) and range(1, W+1) respectively, but in most implementations
++        # they would be range(0, H) and range(0, W). Keeping it at as is to match the original code.
++        y_range = not_mask.cumsum(1, dtype=torch.float32)
++        x_range = not_mask.cumsum(2, dtype=torch.float32)
++        # "Normalize" the position index such that it ranges in [0, 2π].
++        # Note: Adding epsilon on the denominator should not be needed as all values of y_embed and x_range
++        # are non-zero by construction. This is an artifact of the original code.
++        y_range = y_range / (y_range[:, -1:, :] + self._eps) * self._two_pi
++        x_range = x_range / (x_range[:, :, -1:] + self._eps) * self._two_pi
++        inverse_frequency = self._temperature ** (
++            2 * (torch.arange(self.dimension, dtype=torch.float32, device=x.device) // 2) / self.dimension
++        )
++        x_range = x_range.unsqueeze(-1) / inverse_frequency  # (1, H, W, 1)
++        y_range = y_range.unsqueeze(-1) / inverse_frequency  # (1, H, W, 1)
++        # Note: this stack then flatten operation results in interleaved sine and cosine terms.
++        # pos_embed_x and pos_embed_y are (1, H, W, C // 2).
++        pos_embed_x = torch.stack((x_range[..., 0::2].sin(), x_range[..., 1::2].cos()), dim=-1).flatten(3)
++        pos_embed_y = torch.stack((y_range[..., 0::2].sin(), y_range[..., 1::2].cos()), dim=-1).flatten(3)
++        pos_embed = torch.cat((pos_embed_y, pos_embed_x), dim=3).permute(0, 3, 1, 2)  # (1, C, H, W)
++        return pos_embed
++
++
++class SuperTinyLangModel(nn.Module):
++    '''
++                                            SuperTinyLangPolicy Architecture (with T5)
++        (Memory = [State Token; Image Tokens; Language Token(s)])
++                    ┌─────────────────────┐                                           ┌─────────────────────┐
++                    │   Input Images      │                                           │   Input State       │
++                    │   (3 x 256 x 256)   │                                           │   (26,)             │
++                    └──────────┬──────────┘                                           └──────────┬──────────┘
++                                │                                                                   │
++                                ▼                                                                   ▼
++                    ┌─────────────────────┐                                           ┌─────────────────────┐
++                    │   ResNet Backbone   │                                           │   State MLP         │
++                    │   (e.g. ResNet18)   │                                           │   [26 -> ... -> 128]  │
++                    │   → feat (512,8,8)  │                                           │   → emb (128,)      │
++                    └──────────┬──────────┘                                           └──────────┬──────────┘
++                                │                                                                   │
++                                ▼                                                                   │
++                    ┌─────────────────────┐                                                       │
++                    │   1x1 Conv          │                                                       │
++                    │   512 -> 128        │                                                       │
++                    │   → (128,8,8)       │                                                       │
++                    └──────────┬──────────┘                                                       │
++                                │                                                                   │
++                                ▼ (reshape -> tokens)                                               │
++                    ┌───────────────────────────────────────┐        ┌─────────────────────────────▼───────────────────────┐
++                    │   Image Tokens                        │        │            State Token                              │
++                    │   (64, B, 128)                        │        │            (1, B, 128)                              │
++                    │   ← 8x8 from each camera              │        │                                                     │
++                    └───────────────────────┬───────────────┘        └─────────────────────────────┬───────────────────────┘
++                                            │                                                      │
++                                            │                                                      │
++                                            │                                                      │
++                    ┌───────────────────────▼───────────────┐        ┌─────────────────────────────▼───────────────────────┐
++                    │   Input Language (tokenized)          │        │                                                     │
++                    │   (B, max_seq_len)                    │        │                                                     │
++                    └───────────────────────┬───────────────┘        │                                                     │
++                                            │                        │                                                     │
++                                            ▼                        │                                                     │
++                    ┌───────────────────────────────────────┐        │                                                     │
++                    │   T5 Encoder                          │        │                                                     │
++                    │   -> (B, L, H_t5)                     │        │                                                     │
++                    └───────────────────────┬───────────────┘        │                                                     │
++                                            │                        │                                                     │
++                                            │                        │                                                     │
++                                            │                        │                                                     │
++                                            └────────────────────────┴─────────────────────────────┬───────────────────────┘
++                                                                                                   │
++                                                                                                   ▼
++                                                                                   ┌───────────────────────────────────────┐
++                                                                                   │        Conditioning Memory            │
++                                                                                   │        (65+L, B, 128)                 │
++                                                                                   │        = [state; img_tokens; lang_tok]│
++                                                                                   └───────────────────────────────────────┘
++                                                                                                       │
++                                                                                                       │  (cross-attention context)
++                                                                                                       ▼
++                                                                                   ┌───────────────────────────────────────┐
++                                                                                   │        Queries = Position Embedding   │
++                                                                                   │        ("sinusoidal" or "learnable")  │
++                                                                                   │        (T=chunk_size, B, 128)         │
++                                                                                   └───────────────────────┬───────────────┘
++                                                                                                           │
++                                                                                   ┌───────────────────────▼───────────────┐
++                                                                                   │      SuperTinyLang Decoder (L layers) │
++                                                                                   │   ┌───────────────────────────────┐   │
++                                                                                   │   │  Self-Att -> Cross-Att -> FFN │   │
++                                                                                   │   └───────────────────────────────┘   │
++                                                                                   └───────────────────────┬───────────────┘
++                                                                                                           │
++                                                                                   ┌───────────────────────▼───────────────┐
++                                                                                   │        Action Head                    │
++                                                                                   │        Linear(128 -> A)                │
++                                                                                   │        -> (B, T, A)                    │
++                                                                                   └───────────────────────┬───────────────┘
++                                                                                                           │
++                                                                                                           ▼
++                                                                                               Predicted Action Chunk
++                                                                                                   (e.g. T=30, A=14)
++    '''
++    def __init__(self, config: SuperTinyLangConfig):
++        super().__init__()
++        self.config = config
++
++        # ---- Image Backbone ----
++        if config.image_features:
++            resnet = getattr(torchvision.models, config.vision_backbone)(
++                weights=config.pretrained_backbone_weights,
++                norm_layer=FrozenBatchNorm2d,
++                replace_stride_with_dilation=[False, False, config.replace_final_stride_with_dilation],
++            )
++            self.backbone = IntermediateLayerGetter(resnet, return_layers={"layer4": "feat"})
++            in_channels = resnet.fc.in_features
++            self.img_proj = nn.Conv2d(in_channels, config.dim_model, kernel_size=1)
++            if config.use_image_pos_embedding:
++                self.img_pos_embed = SinusoidalPositionEmbedding2d(config.dim_model // 2)
++            else:
++                self.img_pos_embed = None
++        else:
++            self.backbone = None
++            self.img_proj = None
++            self.img_pos_embed = None
++
++        # ---- State MLP ----
++        state_dim = 0
++        if config.robot_state_feature:
++            state_dim += config.robot_state_feature.shape[0]
++        if config.env_state_feature:
++            state_dim += config.env_state_feature.shape[0]
++        if state_dim > 0:
++            layers = []
++            dims = [state_dim] + config.state_hidden_dims + [config.dim_model]
++            for i in range(len(dims) - 1):
++                layers.append(nn.Linear(dims[i], dims[i + 1]))
++                if i < len(dims) - 2:
++                    layers.append(nn.ReLU())
++            self.state_proj = nn.Sequential(*layers)
++        else:
++            self.state_proj = None
++
++        # ---- Language Encoder (T5) ----
++        # Use T5EncoderModel specifically for T5 (only encoder part)
++        self.lang_encoder = T5EncoderModel.from_pretrained(config.language_backbone)
++        if config.freeze_language_backbone:
++            for param in self.lang_encoder.parameters():
++                param.requires_grad = False
++        # Note: Tokenizer is now loaded in the Policy, not here
++
++        # Language projection layer if needed
++        self.lang_projection = None
++        if config.language_projection_dim is not None and config.language_projection_dim != self.lang_encoder.config.d_model: # T5 uses 'd_model' for hidden size
++            self.lang_projection = nn.Linear(self.lang_encoder.config.d_model, config.dim_model) # Use 'd_model' for T5
++
++        # ---- Position Embedding for Queries ----
++        self.chunk_size = config.chunk_size
++        self.dim_model = config.dim_model
++        if config.query_pos_encoding == "sinusoidal":
++            self.register_buffer("pos_emb", self._build_sinusoidal_pos_embedding())
++        elif config.query_pos_encoding == "learnable":
++            self.pos_emb = nn.Parameter(torch.zeros(config.chunk_size, config.dim_model))
++            nn.init.normal_(self.pos_emb, std=0.02)
++        elif config.query_pos_encoding == "none":
++            self.pos_emb = None
++        else:
++            raise ValueError(f"Unknown query_pos_encoding: {config.query_pos_encoding}")
++
++        # ---- Transformer Decoder ----
++        self.decoder = SuperTinyLangDecoder(config)
++
++        # ---- Action Head ----
++        self.action_head = nn.Linear(config.dim_model, config.action_feature.shape[0])
++
++        self._reset_parameters()
++
++    def _build_sinusoidal_pos_embedding(self):
++        position = torch.arange(self.chunk_size, dtype=torch.float32).unsqueeze(1)
++        div_term = torch.exp(torch.arange(0, self.dim_model, 2, dtype=torch.float32) * (-torch.log(torch.tensor(10000.0)) / self.dim_model))
++        pe = torch.zeros(self.chunk_size, self.dim_model)
++        pe[:, 0::2] = torch.sin(position * div_term)
++        pe[:, 1::2] = torch.cos(position * div_term)
++        return pe  # (T, D)
++
++    def _reset_parameters(self):
++        for p in self.decoder.parameters():
++            if p.dim() > 1:
++                nn.init.xavier_uniform_(p)
++        nn.init.xavier_uniform_(self.action_head.weight)
++        if self.lang_projection is not None:
++            nn.init.xavier_uniform_(self.lang_projection.weight)
++
++    def forward(self, batch_normalized: dict[str, Tensor], lang_tokens: Tensor, lang_masks: Tensor) -> Tensor:
++        """
++        Forward pass for the SuperTinyLangModel.
++        Args:
++            batch_normalized: The normalized batch containing visual/state inputs.
++            lang_tokens: Tokenized language input IDs (B, L).
++            lang_masks: Attention mask for language tokens (B, L), True for valid tokens.
++        """
++        B = self._get_batch_size(batch_normalized)
++        device = batch_normalized[list(batch_normalized.keys())[0]].device # Get device from any tensor in the batch
++
++        memory_parts = []
++
++        # --- Image tokens ---
++        if self.config.image_features and hasattr(self, 'backbone') and self.backbone is not None:
++            img_tokens = []
++            for img in batch_normalized["observation.images"]:
++                feat = self.backbone(img)["feat"]  # (B, C, H, W)
++                feat = self.img_proj(feat)         # (B, D, H, W)
++                if self.img_pos_embed is not None:
++                    pos_embed = self.img_pos_embed(feat) # (1, D, H, W)
++                    feat = feat + pos_embed
++                feat = einops.rearrange(feat, "b d h w -> (h w) b d")
++                img_tokens.append(feat)
++            img_tokens = torch.cat(img_tokens, dim=0)  # (N_img_tokens, B, D)
++            memory_parts.append(img_tokens)
++
++        # --- State token ---
++        if (self.config.robot_state_feature or self.config.env_state_feature) and self.state_proj is not None:
++            state_tokens = []
++            if self.config.robot_state_feature:
++                state_tokens.append(batch_normalized["observation.state"])
++            if self.config.env_state_feature:
++                state_tokens.append(batch_normalized["observation.environment_state"])
++            if state_tokens:
++                state_vec = torch.cat(state_tokens, dim=-1)  # (B, S)
++                state_emb = self.state_proj(state_vec)       # (B, D)
++                state_emb = state_emb.unsqueeze(0)           # (1, B, D)
++                memory_parts.append(state_emb)
++
++        # --- Language tokens (using T5) ---
++        # Pass pre-tokenized language inputs directly to T5
++        # Ensure tokenized inputs are on the correct device
++        tokenized_inputs = {
++            'input_ids': lang_tokens.to(device),
++            'attention_mask': lang_masks.to(device)
++        }
++        # Pass through the T5 encoder
++        # T5 returns last_hidden_state of shape (B, L, H_t5)
++        lang_features = self.lang_encoder(**tokenized_inputs).last_hidden_state # (B, L, H_t5)
++
++        # Transpose to (L, B, H_t5) for memory concatenation
++        lang_features = lang_features.transpose(0, 1) # (L, B, H_t5)
++
++        # Project to model dim if necessary
++        if self.lang_projection is not None:
++            lang_features = self.lang_projection(lang_features) # (L, B, D)
++        elif lang_features.shape[-1] != self.config.dim_model:
++             # If no projection layer but dimensions don't match, raise an error
++             # This should ideally be caught during config validation or model init
++             raise ValueError(f"T5 feature dimension ({lang_features.shape[-1]}) does not match model dimension ({self.config.dim_model}) and no projection layer is defined.")
++
++        memory_parts.append(lang_features)
++
++
++        # --- Concatenate all memory parts ---
++        if not memory_parts:
++            raise ValueError("No observation modalities (image, state, language) provided.")
++
++        memory = torch.cat(memory_parts, dim=0) # (N_total_tokens, B, D)
++
++        # --- Queries ---
++        if self.pos_emb is not None:
++            queries = self.pos_emb.unsqueeze(1).expand(-1, B, -1)  # (T, B, D)
++        else:
++            queries = torch.zeros(
++                (self.config.chunk_size, B, self.config.dim_model),
++                device=memory.device,
++                dtype=memory.dtype,
++            )
++
++        # --- Transformer decoder ---
++        decoder_out = self.decoder(queries, memory)  # (T, B, D)
++
++        # --- Action prediction ---
++        actions = self.action_head(decoder_out.transpose(0, 1))  # (B, T, A)
++        return actions
++
++    def _get_batch_size(self, batch):
++        if "observation.images" in batch:
++            return batch["observation.images"][0].shape[0]
++        elif "observation.state" in batch:
++            return batch["observation.state"].shape[0]
++        elif "observation.environment_state" in batch:
++            return batch["observation.environment_state"].shape[0]
++        else:
++            raise ValueError("Cannot infer batch size from batch keys.")
++
++class SuperTinyLangDecoderLayer(nn.Module):
++    def __init__(self, config: SuperTinyLangConfig):
++        super().__init__()
++        self.self_attn = nn.MultiheadAttention(config.dim_model, config.n_heads, dropout=config.dropout)
++        self.cross_attn = nn.MultiheadAttention(config.dim_model, config.n_heads, dropout=config.dropout)
++        self.linear1 = nn.Linear(config.dim_model, config.dim_feedforward)
++        self.dropout = nn.Dropout(config.dropout)
++        self.linear2 = nn.Linear(config.dim_feedforward, config.dim_model)
++        self.norm1 = nn.LayerNorm(config.dim_model)
++        self.norm2 = nn.LayerNorm(config.dim_model)
++        self.norm3 = nn.LayerNorm(config.dim_model)
++        self.dropout1 = nn.Dropout(config.dropout)
++        self.dropout2 = nn.Dropout(config.dropout)
++        self.dropout3 = nn.Dropout(config.dropout)
++        self.activation = get_activation_fn(config.feedforward_activation)
++        self.pre_norm = config.pre_norm
++        self.causal = config.decoder_self_attn_causal
++        self._chunk_size = config.chunk_size
++
++    def forward(self, tgt, memory):
++        # Self-attention
++        residual = tgt
++        if self.pre_norm:
++            tgt = self.norm1(tgt)
++        attn_mask = None
++        if self.causal:
++            T = tgt.shape[0]  # Should be chunk_size
++            attn_mask = torch.triu(torch.ones(T, T, dtype=torch.bool, device=tgt.device), diagonal=1)
++        tgt = self.self_attn(tgt, tgt, tgt, attn_mask=attn_mask)[0]
++        tgt = residual + self.dropout1(tgt)
++        if not self.pre_norm:
++            tgt = self.norm1(tgt)
++
++        # Cross-attention
++        residual = tgt
++        if self.pre_norm:
++            tgt = self.norm2(tgt)
++        tgt = self.cross_attn(tgt, memory, memory)[0]
++        tgt = residual + self.dropout2(tgt)
++        if not self.pre_norm:
++            tgt = self.norm2(tgt)
++
++        # FFN
++        residual = tgt
++        if self.pre_norm:
++            tgt = self.norm3(tgt)
++        tgt = self.linear2(self.dropout(self.activation(self.linear1(tgt))))
++        tgt = residual + self.dropout3(tgt)
++        if not self.pre_norm:
++            tgt = self.norm3(tgt)
++        return tgt
++
++class SuperTinyLangDecoder(nn.Module):
++    def __init__(self, config: SuperTinyLangConfig):
++        super().__init__()
++        self.layers = nn.ModuleList([SuperTinyLangDecoderLayer(config) for _ in range(config.n_decoder_layers)])
++        self.norm = nn.LayerNorm(config.dim_model) if config.pre_norm else None
++
++    def forward(self, tgt, memory):
++        for layer in self.layers:
++            tgt = layer(tgt, memory)
++        if self.norm is not None:
++            tgt = self.norm(tgt)
++        return tgt
++
++def get_activation_fn(activation: str) -> Callable:
++    if activation == "relu":
++        return F.relu
++    if activation == "gelu":
++        return F.gelu
++    raise RuntimeError(f"Unsupported activation: {activation}")
+diff --git a/lerobot/configs/train.py b/lerobot/configs/train.py
+index 96a460bdf..abf76194b 100644
+--- a/lerobot/configs/train.py
++++ b/lerobot/configs/train.py
+@@ -50,14 +50,14 @@ class TrainPipelineConfig(HubMixin):
+     # AND for the evaluation environments.
+     seed: int | None = 1000
+     # Number of workers for the dataloader.
+-    num_workers: int = 4
+-    batch_size: int = 8
++    num_workers: int = 16
++    batch_size: int = 16
+     steps: int = 100_000
+     eval_freq: int = 20_000
+     log_freq: int = 200
+     save_checkpoint: bool = True
+     # Checkpoint is saved every `save_freq` training iterations and after the last training step.
+-    save_freq: int = 20_000
++    save_freq: int = 10_000
+     use_policy_training_preset: bool = True
+     optimizer: OptimizerConfig | None = None
+     scheduler: LRSchedulerConfig | None = None
