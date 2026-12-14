@@ -29,6 +29,7 @@ torchvision>=0.21.0
 wandb>=0.16.3
 zarr>=2.17.0
 transformers==4.52.4
+sentencepiece>=0.2.0
 num2words>=0.5.14
 accelerate>=1.7.0
 safetensors>=0.4.3

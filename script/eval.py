@@ -15,14 +15,13 @@
 
 import argparse
 
-
 parser = argparse.ArgumentParser(description="Run evaluation for trained models in Isaac Sim")
 parser.add_argument("--task", type=str, default="Task1_Kitchen_Cleanup", help="Task configuration name")
 parser.add_argument(
     "--model-type",
     type=str,
     default="act",
-    choices=["act", "diffusion", "smolvla"],
+    choices=["act", "diffusion", "smolvla", "supertiny", "supertinylang"],
     help="Type of model to use",
 )
 parser.add_argument(
@@ -109,6 +108,7 @@ if args.use_grpc and args.model_path:
     parser.error("--model-path should not be specified when using --use-grpc (model runs on remote server)")
 
 from typing import Optional
+
 from isaacsim.simulation_app import SimulationApp
 
 width, height = map(int, args.resolution.split("x"))
@@ -124,44 +124,44 @@ simulation_app = SimulationApp(
     }
 )
 
-from utility import PrimUtils
-from comm_config.eval_config import EvalConfig
 import json
 import os
 import time
-import numpy as np
 from datetime import datetime
 from pathlib import Path
 from typing import Dict
-import pandas as pd
-import omni.usd
-from omni.isaac.core import World
-from omni.isaac.core.utils.types import ArticulationAction
-from omni.isaac.core.prims import RigidPrim
 
+import numpy as np
+import omni.usd
+import pandas as pd
+from omni.isaac.core import World
+from omni.isaac.core.prims import RigidPrim
+from omni.isaac.core.utils.types import ArticulationAction
+
+import utility.system_utils as system_utils
+from comm_config.camera_config import CameraConfig
+from comm_config.eval_config import EvalConfig
 from comm_config.robot_config import RobotConfig
 from comm_config.simulation_config import SimulationConfig
-from comm_config.camera_config import CameraConfig
+from evaluate.inference_evaluator import (
+    load_evaluation_progress,
+    log_object_reached_target_details,
+    object_is_stably_stacked,
+    object_reached_target,
+    save_evaluation_progress,
+    save_frames_to_video,
+)
+from inference import InferenceConfig, InferenceEngine, ModelLoader, RemoteInferenceEngine, UnitConverter
 from robots.robot_factory import RobotFactory
 from simulation.scene_manager import SceneManager
-from inference import UnitConverter, ModelLoader, InferenceEngine, InferenceConfig, RemoteInferenceEngine
-from utility.logger import Logger
+from utility import PrimUtils
 from utility.camera_utils import get_camera_image
+from utility.logger import Logger
 from utility.plotting_utils import (
-    load_area_points_from_txt,
-    generate_uniform_grid_points,
     generate_results_plot,
+    generate_uniform_grid_points,
+    load_area_points_from_txt,
 )
-
-from evaluate.inference_evaluator import (
-    object_reached_target,
-    object_is_stably_stacked,
-    log_object_reached_target_details,
-    save_frames_to_video,
-    load_evaluation_progress,
-    save_evaluation_progress,
-)
-import utility.system_utils as system_utils
 
 
 class EvaluationRunner:

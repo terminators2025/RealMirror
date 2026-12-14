@@ -13,15 +13,17 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-import torch
-import grpc
-import threading
-import uuid
-import numpy as np
-import time
 import queue
+import threading
+import time
+import uuid
 from collections import OrderedDict
-from typing import Optional, Callable, Dict
+from typing import Callable, Dict, Optional
+
+import grpc
+import numpy as np
+import torch
+
 from utility.logger import Logger
 
 try:
@@ -30,9 +32,9 @@ except ImportError:
     Logger.error("Failed to import gRPC proto files. Please run 'cd inference/proto && bash gen.sh'")
     raise
 
+from inference.metrics_collector import MetricsCollector
 from inference.model_loader import ModelLoader
 from inference.temporal_ensembler import TemporalEnsembler
-from inference.metrics_collector import MetricsCollector
 
 
 class InferenceRequestItem:
@@ -280,6 +282,13 @@ class InferenceServicer(inference_pb2_grpc.InferenceServiceServicer):
     def Predict(self, request, context):
         start_time = time.time()
         request_id = str(uuid.uuid4())
+
+        model_type = getattr(self.inference_engine.model_loader, "model_type", None)
+        if model_type == "supertinylang" and not request.task.strip():
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "task must be a non-empty string for supertinylang",
+            )
 
         try:
             episode_id = request.episode_id

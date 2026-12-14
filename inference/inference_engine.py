@@ -13,13 +13,15 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from typing import Any, Dict, Optional
+
 import numpy as np
 import torch
-from typing import Optional, Dict, Any
 from PIL import Image
-from utility.logger import Logger
-from inference.unit_converter import UnitConverter
+
 from inference.model_loader import ModelLoader
+from inference.unit_converter import UnitConverter
+from utility.logger import Logger
 
 
 class InferenceEngine:
@@ -50,8 +52,8 @@ class InferenceEngine:
         self.image_resolution = image_resolution
         self.device = model_loader.device
 
-        # Task name for models that require it (pi0, smolvla)
-        self.task_name = None
+        # Task name for models that require it (pi0, smolvla, supertinylang)
+        self.task_name: Optional[str] = None
 
         Logger.info(f"InferenceEngine initialized with {num_actions_in_chunk} actions per chunk")
 
@@ -134,15 +136,20 @@ class InferenceEngine:
         Returns:
             Observation dictionary ready for model inference
         """
-        observation = {
+        observation: Dict[str, Any] = {
             "observation.state": state,
             "observation.images.left_wrist_camera": left_wrist_tensor,
             "observation.images.right_wrist_camera": right_wrist_tensor,
             "observation.images.head_camera": head_tensor,
         }
 
-        # Add task name for models that require it
-        if self.model_loader.model_type in ["pi0", "smolvla"]:
+        # supertinylang tokenizes "task" inside select_action and raises
+        # KeyError without it, so reject an empty task before inference.
+        if self.model_loader.model_type == "supertinylang":
+            if not self.task_name or not self.task_name.strip():
+                raise ValueError("A non-empty task name is required for supertinylang")
+            observation["task"] = [self.task_name]
+        elif self.model_loader.model_type in ["pi0", "smolvla"]:
             if self.task_name:
                 observation["task"] = [self.task_name]
             else:
@@ -172,6 +179,7 @@ class InferenceEngine:
                 action_tensor = policy.select_action(observation)
 
         # Process output based on dimensions
+        next_action_tensor: torch.Tensor
         if action_tensor.dim() == 3:
             # Take first N actions from chunk
             next_action_tensor = action_tensor[0, : self.num_actions_in_chunk]

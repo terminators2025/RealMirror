@@ -127,7 +127,7 @@ cd RealMirror
 2. Fetch lerobot by git submodule command:
 ```bash
 GIT_LFS_SKIP_SMUDGE=1 git submodule init
-GIT_LFS_SMUDGE=1 GIT_LFS_SKIP_SMUDGE=1 git submodule update
+GIT_LFS_SKIP_SMUDGE=1 git submodule update
 
 # One command: checks out the pinned LeRobot commit and applies the right patch.
 #   default           benchmark / training profile
@@ -137,7 +137,7 @@ bash patches/apply_lerobot_patch.sh
 ```
 3. Install LeRobot in editable mode into Isaac Sim's Python environment
 ```bash
-$isaac_sim_dir/python.sh -m pip install -e .
+$isaac_sim_dir/python.sh -m pip install -e thirdparty/lerobot
 ```
 4.  Install RealMirror in editable mode into Isaac Sim's Python site-packages library
 ```bash
@@ -325,6 +325,16 @@ isaacsim_py script/eval.py --task Task5_Air_Fryer_Manipulation --model-type smol
 
   After downloading, ensure the model is placed in the root directory of this project.
 
+#### 2.4.3 Remote Inference (gRPC)
+
+RealMirror can run rendering and model inference in separate processes. The Isaac Sim client sends observations over gRPC; the server owns the model checkpoint and returns action chunks.
+
+- Use the default `customizations` LeRobot profile for ACT, Diffusion, and SmolVLA.
+- Use `--profile full` for `supertiny` and `supertinylang`.
+- `supertinylang` also requires a non-empty natural-language task description.
+
+For complete server/client commands, checkpoint requirements, and a minimal verification workflow, see <a href="docs/grpc_inference.md">gRPC Remote Inference</a>.
+
 ### 2.5  Teleoperation
 
 RealMirror supports two teleoperation modes. Choose based on your use case:
@@ -449,7 +459,7 @@ Alternatively, you can set up a Python or Conda virtual environment:
    source realmirror_train_env/bin/activate
 
    # Or using Conda
-   conda create -n realmirror_train_env python=3.10
+   conda create -n realmirror_train_env python=3.11
    conda activate realmirror_train_env
    ```
 

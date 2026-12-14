@@ -13,8 +13,10 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 import os
-import torch
 from typing import Optional
+
+import torch
+
 from utility.logger import Logger
 
 
@@ -24,30 +26,38 @@ class ModelLoader:
     """
 
     # Supported model types
-    SUPPORTED_MODELS = ["act", "pi0", "diffusion", "smolvla"]
+    SUPPORTED_MODELS = [
+        "act",
+        "pi0",
+        "diffusion",
+        "smolvla",
+        "supertiny",
+        "supertinylang",
+    ]
 
     def __init__(self, model_type: str, model_path: str, device: Optional[str] = None):
         """
         Initialize the model loader.
 
         Args:
-            model_type: Type of model to load (act, pi0, diffusion, smolvla)
+            model_type: Type of model to load (act, pi0, diffusion, smolvla,
+                supertiny, supertinylang)
             model_path: Path to the pretrained model
             device: Device to load model on (cuda/cpu). If None, auto-detect.
         """
         if model_type not in self.SUPPORTED_MODELS:
-            raise ValueError(
-                f"Unsupported model type: {model_type}. Supported types: {self.SUPPORTED_MODELS}"
-            )
+            raise ValueError(f"Unsupported model type: {model_type}. Supported types: {self.SUPPORTED_MODELS}")
 
         self.model_type = model_type
         self.model_path = model_path
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.policy = None
+        # Preserve the checkpoint value before disabling policy-internal
+        # ensembling for the SuperTiny policies. The gRPC server reads this
+        # attribute when configuring its own temporal ensembler.
+        self.checkpoint_temporal_ensemble_coeff: Optional[float] = None
 
-        Logger.info(
-            f"ModelLoader initialized for {model_type} model on device: {self.device}"
-        )
+        Logger.info(f"ModelLoader initialized for {model_type} model on device: {self.device}")
 
     def _validate_model_path(self) -> bool:
         """
@@ -82,6 +92,14 @@ class ModelLoader:
                 "lerobot.common.policies.smolvla.modeling_smolvla",
                 "SmolVLAPolicy",
             ),
+            "supertiny": (
+                "lerobot.common.policies.supertiny.modeling_supertiny",
+                "SuperTinyPolicy",
+            ),
+            "supertinylang": (
+                "lerobot.common.policies.supertinylang.modeling_supertinylang",
+                "SuperTinyLangPolicy",
+            ),
         }
 
         if self.model_type not in policy_map:
@@ -101,13 +119,31 @@ class ModelLoader:
         Returns:
             Loaded and prepared policy model
         """
-        Logger.info(
-            f"Loading {self.model_type.upper()} model from: {self.model_path}"
-        )
+        Logger.info(f"Loading {self.model_type.upper()} model from: {self.model_path}")
 
         policy = policy_class.from_pretrained(self.model_path)
         policy.to(self.device)
         policy.eval()
+
+        self.checkpoint_temporal_ensemble_coeff = getattr(policy.config, "temporal_ensemble_coeff", None)
+
+        # supertiny / supertinylang read self._action_queue unconditionally in
+        # select_action(), but reset() only creates that queue when
+        # temporal_ensemble_coeff is None — unlike ACT, they have no early
+        # return for the ensembler path. A checkpoint trained with a coefficient
+        # therefore raises AttributeError on the first inference call.
+        # Clear the coefficient and reset again so the action-queue path is
+        # used; BatchingInferenceEngine applies its own temporal ensembling on
+        # top of the returned chunk.
+        if self.model_type in ("supertiny", "supertinylang"):
+            original_coeff = self.checkpoint_temporal_ensemble_coeff
+            if original_coeff is not None:
+                Logger.info(
+                    f"Disabling policy-internal temporal ensembling "
+                    f"(checkpoint coeff={original_coeff}); the caller ensembles instead"
+                )
+            setattr(policy.config, "temporal_ensemble_coeff", None)
+            policy.reset()
 
         return policy
 
@@ -127,18 +163,14 @@ class ModelLoader:
             },
             "diffusion": {
                 "target": lambda: self.policy.diffusion.unet,
-                "setter": lambda compiled: setattr(
-                    self.policy.diffusion, "unet", compiled
-                ),
+                "setter": lambda compiled: setattr(self.policy.diffusion, "unet", compiled),
                 "backend": "inductor",
                 "kwargs": {"dynamic": True},
                 "name": "Diffusion UNet",
             },
             "smolvla": {
                 "target": lambda: self.policy.model.vlm_with_expert,
-                "setter": lambda compiled: setattr(
-                    self.policy.model, "vlm_with_expert", compiled
-                ),
+                "setter": lambda compiled: setattr(self.policy.model, "vlm_with_expert", compiled),
                 "backend": "inductor",
                 "kwargs": {"dynamic": True},
                 "name": "SmolVLA VLM",
@@ -152,17 +184,11 @@ class ModelLoader:
         try:
             config = compile_configs[self.model_type]
             target_model = config["target"]()
-            compiled_model = torch.compile(
-                target_model, backend=config["backend"], **config["kwargs"]
-            )
+            compiled_model = torch.compile(target_model, backend=config["backend"], **config["kwargs"])
             config["setter"](compiled_model)
-            Logger.info(
-                f"{config['name']} compiled with {config['backend']} backend"
-            )
+            Logger.info(f"{config['name']} compiled with {config['backend']} backend")
         except Exception as e:
-            Logger.warning(
-                f"Failed to compile {self.model_type} model, continuing without optimization: {e}"
-            )
+            Logger.warning(f"Failed to compile {self.model_type} model, continuing without optimization: {e}")
 
     def load_model(self) -> bool:
         """

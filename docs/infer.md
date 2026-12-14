@@ -6,7 +6,7 @@ The `script/infer.py` tool enables interactive validation of trained VLA models 
 
 ## Key Features
 
-- **Multi-Model Support**: Compatible with ACT, Diffusion Policy, and SmolVLA architectures
+- **Multi-Model Support**: Compatible with ACT, Diffusion Policy, SmolVLA, supertiny, and supertinylang architectures
 - **Interactive Testing**: Real-time model inference with keyboard controls
 - **Visual Debugging**: Observe robot actions and scene interactions in Isaac Sim
 - **Flexible Configuration**: Supports multiple tasks and model configurations
@@ -30,11 +30,14 @@ $isaac_sim_dir/python.sh script/infer.py \
 | Argument | Required | Description | Default |
 |----------|----------|-------------|---------|
 | `--task` | Yes | Task configuration name (e.g., `Task1_Kitchen_Cleanup`) | - |
-| `--model-type` | Yes | Model architecture: `act`, `diffusion`, or `smolvla` | - |
+| `--model-type` | Yes | Model architecture: `act`, `diffusion`, `smolvla`, `supertiny`, or `supertinylang` | - |
 | `--model-path` | Yes | Path to trained model checkpoint directory | - |
 | `--arc2gear` | No | Enable arc-to-gear conversion for hand joints | False |
 | `--headless` | No | Run without GUI (for automated testing) | False |
-| `--task-name` | No | Natural language task description (required for SmolVLA) | None |
+| `--task-name` | For SmolVLA and supertinylang | Natural language task description; must be non-empty for supertinylang | None |
+| `--use-grpc` | No | Use a remote gRPC inference server instead of local inference | False |
+| `--grpc-server` | No | Remote server address (`host:port`) | `localhost:50055` |
+| `--grpc-timeout` | No | gRPC request timeout in seconds | 300.0 |
 | `--num-actions` | No | Number of actions to use from model output chunk | 5 |
 | `--max-steps` | No | Maximum number of simulation steps before auto-exit | 1000 |
 | `--resolution` | No | UI window resolution (e.g., `1920x1080`, `1280x720`) | `1920x1080` |
@@ -102,6 +105,23 @@ $isaac_sim_dir/python.sh script/infer.py \
 ```
 
 Use lower resolution to improve rendering performance during video recording.
+
+### Example 6: Remote inference over gRPC
+
+Start `script/grpc_server.py` with the model type and checkpoint in a separate shell, then connect this client with `--use-grpc`. Do not pass `--model-path` to the client. `supertinylang` requires the `full` LeRobot profile and a non-empty `--task-name`.
+
+```bash
+$isaac_sim_dir/python.sh script/infer.py \
+    --task Task1_Kitchen_Cleanup \
+    --model-type supertinylang \
+    --task-name "Pick up the red potato chip and place it into the yellow basket" \
+    --arc2gear \
+    --headless \
+    --use-grpc \
+    --grpc-server 127.0.0.1:50055
+```
+
+See [gRPC Remote Inference](grpc_inference.md) for server commands, profile requirements, and verification steps.
 
 ## Interactive Controls
 

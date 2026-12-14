@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+
 import numpy as np
 
 parser = argparse.ArgumentParser(description="Run robot inference with pretrained models")
@@ -9,7 +10,7 @@ parser.add_argument(
     "--model-type",
     type=str,
     default="act",
-    choices=["act", "diffusion", "smolvla"],
+    choices=["act", "diffusion", "smolvla", "supertiny", "supertinylang"],
     help="Type of model to use",
 )
 parser.add_argument(
@@ -66,6 +67,8 @@ args = parser.parse_args()
 # Validate arguments
 if not args.use_grpc and not args.model_path:
     parser.error("--model-path is required when not using --use-grpc")
+if args.model_type == "supertinylang" and (not args.task_name or not args.task_name.strip()):
+    parser.error("--task-name is required and must be non-empty for supertinylang")
 
 width, height = map(int, args.resolution.split("x"))
 
@@ -83,19 +86,19 @@ simulation_app = SimulationApp(
     }
 )
 
+import carb.input
 from omni.isaac.core import World
 from omni.isaac.core.utils.types import ArticulationAction
-import carb.input
 
+import utility.system_utils as system_utils
+from comm_config.camera_config import CameraConfig
 from comm_config.robot_config import RobotConfig
 from comm_config.simulation_config import SimulationConfig
-from comm_config.camera_config import CameraConfig
+from inference import InferenceConfig, InferenceEngine, ModelLoader, RemoteInferenceEngine, UnitConverter
 from robots.robot_factory import RobotFactory
 from simulation.scene_manager import SceneManager
-from inference import UnitConverter, ModelLoader, InferenceEngine, InferenceConfig, RemoteInferenceEngine
-from utility.logger import Logger
 from utility.camera_utils import get_camera_image
-import utility.system_utils as system_utils
+from utility.logger import Logger
 
 
 class InferenceRunner:
