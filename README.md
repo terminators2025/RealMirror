@@ -22,6 +22,7 @@
 
 ---
 - **[coming soon]** We are about to provide a sample dataset for trajectory automatic generation based on Seed2Scale scheme, as well as corresponding visual physics playback tools and quantitative evaluation results to help users quickly understand the powerful performance and accuracy of our scheme. Check it out: [Example Project](https://github.com/terminators2025/Seed2Scale-Example)
+- **[2026-12-14]** The **PICO hand-tracking client is now open source**, including its Unity project, prebuilt APK, installation/IP configuration guide, UDP protocol, and reproducible Android build. Get it here: **[RealMirror Hand Tracking App](https://github.com/terminators2025/RealMirror-hand-tracking-application)**.
 - **[2026-11-15]** The **complete teleoperation stack is now open source**. Both halves — the Isaac Sim-side control stack (`controllers/`, `teleoperation/`, `hand_tracking/`) and the XR-Linker WebXR transport (`tools/xr_linker/`) — ship as readable source instead of compiled artifacts. See *§2.5 Teleoperation* for the architecture and [teleoperation_architecture.md](docs/teleoperation_architecture.md) for how controller data reaches the simulator.
 - **[2026-04-13]** Please check our latest homepage about Seed2Scale！[Seed2Scale Homepage](https://terminators2025.github.io/Seed2Scale.github.io/)
 - **[2026-03-09]** We have launched an automatic large-scale upper limb trajectory generation scheme based on the RealMirror platform **Seed2Scale**, which provides a mode based generation paradigm with SOTA performance. Please refer to our paper for details！Check it out: [Paper](https://arxiv.org/abs/2603.08260).
@@ -362,9 +363,11 @@ If you moved XR-Linker's data directory, point the simulation at it explicitly w
 
 #### 2.5.2 Hand Tracking (Gesture-based Teleoperation)
 
-No XR-Linker needed. The headset streams 26-DOF hand joint data directly to RealMirror over UDP.
+No XR-Linker needed. The headset streams 26 hand-joint poses directly to RealMirror over UDP port 8090.
 
-See <a href="docs/hand_tracking_quick_start.md">hand_tracking_quick_start.md</a> for the full setup guide, including APK installation, IP configuration, data pipeline verification, and all teleoperation parameters.
+> **PICO client:** download the prebuilt APK or build from the open Unity source at **[RealMirror Hand Tracking App](https://github.com/terminators2025/RealMirror-hand-tracking-application)**. Its README covers installation, receiver-IP configuration, the UDP data format, and Android builds.
+
+See <a href="docs/hand_tracking_quick_start.md">hand_tracking_quick_start.md</a> for the RealMirror-side setup, data pipeline verification, and teleoperation parameters.
 
 **Quick start:**
 

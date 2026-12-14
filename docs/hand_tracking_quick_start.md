@@ -1,18 +1,33 @@
 ## 1. Install the RealMirror Hand Tracking APK
 
-Download `realmirror_hand_tracking.apk` from the release page:
+Download `realmirror_hand_tracking.apk` or build the open Unity project from the client repository:
 
-👉 **[https://github.com/terminators2025/RealMirror-hand-tracking-application](https://github.com/terminators2025/RealMirror-hand-tracking-application)**
+👉 **[RealMirror Hand Tracking App — APK, source, installation, and build guide](https://github.com/terminators2025/RealMirror-hand-tracking-application)**
+
+From that repository's root, the prebuilt client can be installed with:
+
+```bash
+adb install -r realmirror_hand_tracking.apk
+```
+
+The client repository's README includes signature-conflict handling and
+debug-build verification. The sections below cover the RealMirror receiver.
 
 ## 2. Configure the Server IP
 
-On the headset, create (do **not** modify an existing file — create a new one) the server config file at:
+On the headset, create or edit `server_config.txt` at:
 
 ```
 /Android/data/com.PICOcompany.hand_tracking/files/server_config.txt
 ```
 
+On Android, the full path is normally
+`/sdcard/Android/data/com.PICOcompany.hand_tracking/files/server_config.txt`.
+
 Write your machine's IP address into this file. The UDP port is fixed at `8090`.
+The file contains only the IP address, for example `192.168.1.105`. If the file
+is absent, the app creates it with this default address on first launch. After
+changing the address, restart the app so it reloads the configuration.
 
 ## 3. Launch the APK
 
